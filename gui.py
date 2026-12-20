@@ -32,7 +32,7 @@ except Exception:  # pragma: no cover
     DND_FILES = TkinterDnD = None
     HAVE_DND = False
 
-APP_VERSION = "1.4.25"
+APP_VERSION = "1.4.26"
 
 # Where the "support the author" button leads. Leave empty to hide the button until a page exists.
 DONATE_URL = ""
@@ -803,7 +803,9 @@ class App:
         self.render()
 
     def choose_ffmpeg(self):
+        own = core.ffmpeg_dir()
         p = filedialog.askopenfilename(title=self.t["ffmpeg_dialog"],
+                                       initialdir=own if os.path.isdir(own) else None,
                                        filetypes=[("ffmpeg", "ffmpeg*"), (self.t["all_types"], "*.*")])
         if p:
             found = core.find_ffmpeg(p)
