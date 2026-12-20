@@ -32,7 +32,7 @@ except Exception:  # pragma: no cover
     DND_FILES = TkinterDnD = None
     HAVE_DND = False
 
-APP_VERSION = "1.4.24"
+APP_VERSION = "1.4.25"
 
 # Where the "support the author" button leads. Leave empty to hide the button until a page exists.
 DONATE_URL = ""
@@ -1074,7 +1074,7 @@ class App:
         path = self.ffmpeg
 
         def job():
-            cur, new = core.ffmpeg_version(path), core.latest_ffmpeg_version()
+            cur, new = core.own_ffmpeg_version(path), core.latest_ffmpeg_version()
             self.q.put(("ff_ver", (cur, new)))
 
         threading.Thread(target=job, daemon=True).start()
@@ -1249,7 +1249,7 @@ class App:
                     if found:
                         self.ffmpeg = found
                         self.ff_new = None
-                        self.ff_cur = core.ffmpeg_version(found)
+                        self.ff_cur = core.own_ffmpeg_version(found)
                         if self.video:
                             self.set_video(self.video)
                     dirty = True

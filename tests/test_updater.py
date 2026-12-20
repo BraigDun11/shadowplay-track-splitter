@@ -66,3 +66,24 @@ open(exe, "wb").write(b"MZold"); open(new, "wb").write(b"MZnew")
 u.apply_update(new, exe)
 assert open(exe, "rb").read() == b"MZnew" and open(exe + ".old", "rb").read() == b"MZold"
 print("OK")
+
+
+def test_atom_fallback():
+    """When the API is unavailable the tags of the Atom feed are used."""
+    import io
+    feed = (b'<feed><entry><link rel="alternate" href="https://github.com/BraigDun11/shadowplay-track-splitter/releases/tag/v1.4.25"/></entry>'
+            b'<entry><link href="https://github.com/BraigDun11/shadowplay-track-splitter/releases/tag/v1.4"/></entry></feed>')
+    real = u.urllib.request.urlopen
+    u.urllib.request.urlopen = lambda *a, **k: io.BytesIO(feed)
+    try:
+        rel = u.fetch_tags()
+    finally:
+        u.urllib.request.urlopen = real
+    assert [r["tag_name"] for r in rel] == ["v1.4.25", "v1.4"], rel
+    up = u.pick_update(rel, "1.4.20", dev=True)
+    assert up and up["tag"] == "v1.4.25" and up["url"].endswith("/v1.4.25/ShadowPlayTrackSplitter.exe"), up
+    assert u.pick_update(rel, "1.4.20", dev=False)["tag"] == "v1.4"
+
+
+test_atom_fallback()
+print("OK")

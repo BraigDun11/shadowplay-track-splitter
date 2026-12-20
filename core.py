@@ -330,7 +330,8 @@ def download_ffmpeg(progress=None, urls=None, cancelled=None):
     dest = ffmpeg_dir()
     os.makedirs(dest, exist_ok=True)
     last = None
-    for url in (urls or FFMPEG_URLS):
+    newest, found_urls = latest_ffmpeg()
+    for url in (urls or (found_urls + [u_ for u_ in FFMPEG_URLS if u_ not in found_urls])):
         tmp = os.path.join(dest, "download.zip.part")
         try:
             req = urllib.request.Request(url, headers={"User-Agent": "ShadowPlayTrackSplitter"})
@@ -360,6 +361,12 @@ def download_ffmpeg(progress=None, urls=None, cancelled=None):
                 raise ValueError("ffmpeg.exe not found in the archive")
             for n_, out in found.items():
                 os.replace(out + ".part", out)
+            ver = newest or ffmpeg_version(found["ffmpeg.exe"])
+            try:
+                with open(os.path.join(dest, "version.txt"), "w", encoding="ascii") as f:
+                    f.write(".".join(map(str, ver)) if ver else "")
+            except OSError:
+                pass
             if progress:
                 progress(1.0)
             return found["ffmpeg.exe"]
@@ -375,29 +382,66 @@ def download_ffmpeg(progress=None, urls=None, cancelled=None):
 
 
 FFMPEG_LATEST_URL = "https://www.gyan.dev/ffmpeg/builds/release-version"
+FFMPEG_GITHUB_API = "https://api.github.com/repos/GyanD/codexffmpeg/releases/latest"   # same builds, fast CDN
+
+
+def _vtuple(txt):
+    m_ = re.match(r"n?(\d+(?:\.\d+){0,2})", (txt or "").strip())
+    if not m_:
+        return None
+    v = [int(x) for x in m_.group(1).split(".")]
+    return tuple(v + [0] * (3 - len(v)))                   # (8, 0) == (8, 0, 0)
 
 
 def ffmpeg_version(path):
     """Version of an ffmpeg executable as a tuple, e.g. (7, 1, 1); None if it cannot be told."""
     try:
         r = subprocess.run([path, "-version"], capture_output=True, text=True, creationflags=NO_WINDOW)
-        m_ = re.match(r"ffmpeg version n?(\d+(?:\.\d+){0,2})", r.stdout or "")
-        return tuple(int(x) for x in m_.group(1).split(".")) if m_ else None
+        m_ = re.match(r"ffmpeg version (\S+)", r.stdout or "")
+        return _vtuple(m_.group(1)) if m_ else None
     except Exception:
         return None
 
 
-def latest_ffmpeg_version(timeout=8):
-    """Newest release version of ffmpeg for Windows as a tuple (gyan.dev); None when offline."""
+def latest_ffmpeg(timeout=15):
+    """(version tuple, [download addresses]) of the newest Windows ffmpeg release; (None, []) when offline.
+    GitHub is tried first (fast), the builder's own site is the fallback."""
+    import json
     import urllib.request
+    hdr = {"User-Agent": "ShadowPlayTrackSplitter"}
     try:
-        req = urllib.request.Request(FFMPEG_LATEST_URL, headers={"User-Agent": "ShadowPlayTrackSplitter"})
-        with urllib.request.urlopen(req, timeout=timeout) as r:
-            txt = r.read(64).decode("ascii", "ignore").strip()
-        m_ = re.match(r"(\d+(?:\.\d+){0,2})", txt)
-        return tuple(int(x) for x in m_.group(1).split(".")) if m_ else None
+        with urllib.request.urlopen(urllib.request.Request(FFMPEG_GITHUB_API, headers=hdr), timeout=timeout) as r:
+            j = json.loads(r.read().decode("utf-8"))
+        urls = [a_["browser_download_url"] for a_ in j.get("assets", [])
+                if a_.get("name", "").endswith("essentials_build.zip")]
+        ver = _vtuple(j.get("tag_name"))
+        if ver and urls:
+            return ver, urls
     except Exception:
-        return None
+        pass
+    try:
+        req = urllib.request.Request(FFMPEG_LATEST_URL, headers=hdr)
+        with urllib.request.urlopen(req, timeout=timeout) as r:
+            ver = _vtuple(r.read(64).decode("ascii", "ignore"))
+        return ver, FFMPEG_URLS[:1]
+    except Exception:
+        return None, []
+
+
+def latest_ffmpeg_version(timeout=15):
+    return latest_ffmpeg(timeout)[0]
+
+
+def own_ffmpeg_version(path):
+    """Version of our downloaded copy: what was recorded when it was installed, else asked from the exe."""
+    try:
+        with open(os.path.join(os.path.dirname(path), "version.txt"), encoding="ascii") as f:
+            v = _vtuple(f.read())
+        if v:
+            return v
+    except OSError:
+        pass
+    return ffmpeg_version(path)
 
 
 def is_own_ffmpeg(path):

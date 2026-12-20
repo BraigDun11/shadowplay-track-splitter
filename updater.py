@@ -63,18 +63,45 @@ def pick_update(releases, current, dev=False):
     return best
 
 
-def fetch_releases(timeout=8):
+def fetch_releases(timeout=15):
     req = urllib.request.Request(API, headers={"User-Agent": UA, "Accept": "application/vnd.github+json"})
     with urllib.request.urlopen(req, timeout=timeout) as r:
         return json.loads(r.read().decode("utf-8"))
 
 
-def check(current, dev=False, timeout=8):
-    """Returns (update_or_None, error_text_or_None)."""
+ATOM = "https://github.com/%s/releases.atom" % REPO
+EXE_NAME = "ShadowPlayTrackSplitter.exe"
+
+
+def fetch_tags(timeout=15):
+    """Fallback when the API is unavailable (rate limit, proxy): the public Atom feed lists the release tags.
+    Returns releases shaped like the API's, with the exe address built from the tag."""
+    req = urllib.request.Request(ATOM, headers={"User-Agent": UA})
+    with urllib.request.urlopen(req, timeout=timeout) as r:
+        txt = r.read().decode("utf-8", "replace")
+    out = []
+    for tag in re.findall(r"/releases/tag/([^\"<]+)", txt):
+        out.append({"tag_name": tag, "html_url": "https://github.com/%s/releases/tag/%s" % (REPO, tag),
+                    "assets": [{"name": EXE_NAME, "size": 0,
+                                "browser_download_url": DOWNLOAD_PREFIX + tag + "/" + EXE_NAME}]})
+    return out
+
+
+def check(current, dev=False, timeout=15):
+    """Returns (update_or_None, error_text_or_None).  Tries the API up to 3 times, then the Atom feed."""
+    import time
+    err = None
+    for i in range(3):
+        try:
+            return pick_update(fetch_releases(timeout), current, dev), None
+        except Exception as ex:     # offline, rate limit, timeout ...
+            err = str(ex)
+            if i < 2:
+                time.sleep(1.5 * (i + 1))
     try:
-        return pick_update(fetch_releases(timeout), current, dev), None
-    except Exception as ex:     # offline, rate limit, ...
-        return None, str(ex)
+        return pick_update(fetch_tags(timeout), current, dev), None
+    except Exception as ex:
+        return None, "%s / %s" % (err, ex)
 
 
 def download(url, dest, progress=None, size=0, sha256=None, cancelled=None):
