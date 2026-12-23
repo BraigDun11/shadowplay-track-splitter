@@ -53,6 +53,7 @@ MSG = {
         "stretch": "    stretching video by x{s:.4f} to match audio",
         "fit": "    {n} track: tempo changed by x{r:.4f} to match the video length (re-encoded)",
         "ev_head": "    Places worth listening to ({n}; time in the finished video):",
+        "snap": "    borders moved onto the edge of PC silence: {n}",
         "conf": "    border confidence: {hi} of {n} sure, {mid} medium, {lo} doubtful (mostly silence or unclear sound around them)",
         "ev_low": "the border between PC and microphone is a guess here (silence or unclear sound): a short piece of the other track is possible",
         "ev_shift": "the chunk schedule shifted (a chunk of {n} packets instead of {nom}): a click, a cut or swapped bits are possible",
@@ -106,6 +107,7 @@ MSG = {
         "stretch": "    растягиваю видео в {s:.4f} раза, чтобы совпало со звуком",
         "fit": "    дорожка {n}: темп изменён в {r:.4f} раза, чтобы совпало с длиной видео (перекодирование)",
         "ev_head": "    Места, которые стоит прослушать ({n}; время в готовом видео):",
+        "snap": "    границ передвинуто к краю тишины ПК: {n}",
         "conf": "    уверенность в границах: {hi} из {n} надёжные, {mid} средние, {lo} сомнительные (вокруг тишина или непонятный звук)",
         "ev_low": "граница между PC и микрофоном здесь поставлена наугад (тишина или неясный звук): возможен короткий кусочек чужой дорожки",
         "ev_shift": "расписание кусков сдвинулось (кусок из {n} пакетов вместо {nom}): возможны щелчок, обрыв или перепутанные кусочки",
@@ -385,7 +387,7 @@ def download_ffmpeg(progress=None, urls=None, cancelled=None):
     raise OSError(str(last))
 
 
-ALGO = "segment-dp + levels (sparse stereo) + edge confidence"
+ALGO = "segment-dp + levels (sparse stereo) + edge confidence + silence snap"
 FFMPEG_LATEST_URL = "https://www.gyan.dev/ffmpeg/builds/release-version"
 FFMPEG_GITHUB_API = "https://api.github.com/repos/GyanD/codexffmpeg/releases/latest"   # same builds, fast CDN
 
@@ -750,6 +752,39 @@ def segment_labels(s, m, P, Lm, mono_pc=False, prior=None, lmin=8, progress=None
     return lab, runs
 
 
+def snap_silence(runs, s, m, e, win=10, lmin=8):
+    """Borders of PC chunks that are digital silence (nothing was playing on the PC).
+    Such a chunk is silent from its first to its last packet, so the packets around it that are not
+    silent (and look like the microphone) are leaks from the neighbouring mic chunk: the border is
+    moved onto the edge of the silence.  Only borders where the signal clearly says so are moved.
+    Returns (new runs, number of moved borders)."""
+    sil = (m < 1.0) & (s < 0.40)
+    n = len(s)
+    bounds = [r[0] for r in runs] + [runs[-1][1]]
+    types = [r[2] for r in runs]
+    moved = 0
+    for i, (b, en, t) in enumerate(runs):
+        if t != 1 or i == 0 or i == len(runs) - 1 or float(np.mean(sil[b:en])) < 0.7:
+            continue
+        idx = np.flatnonzero(sil[b:min(en + 6, n)]) + b
+        if len(idx) == 0:
+            continue
+        f, l = int(idx[0]), int(idx[-1])
+        # start: not silent packets before the first silent one that vote for the mic -> give them back
+        if 0 < f - b <= win and float(np.mean(e[b:f] < 0)) > 0.5 and f - bounds[i - 1] >= lmin:
+            bounds[i] = f
+            moved += 1
+        # end: the true PC chunk ends with the last silent packet (+1 for the decoder smear)
+        ne = l + 2
+        if ne != en and (l >= en or (ne < en and en - ne <= win and float(np.mean(e[ne:en] < 0)) > 0.5)):
+            nxt = bounds[i + 2]
+            if nxt - ne >= lmin and ne - bounds[i] >= lmin:
+                bounds[i + 1] = ne
+                moved += 1
+    new = [(bounds[i], bounds[i + 1], types[i]) for i in range(len(runs))]
+    return new, moved
+
+
 def edge_confidence(e, runs, win=8):
     """How well the packets around every border between two runs agree with the border.
     Returns (positions, confidence 0..1, informative packet count): a border is trustworthy when many
@@ -1021,6 +1056,10 @@ def process(video, ffmpeg=None, stream=0, swap=False, match_video=False, video_s
 
         nomlen = {1: P - Lm, 0: Lm}
         ev_, _ = _evidence(s, m, mono_pc)
+        runs, n_snap = snap_silence(runs, s, m, ev_)
+        for b_, e_, t_ in runs:
+            lab[b_:e_] = t_
+        say("snap", n=n_snap)
         epos, econf, einfo = edge_confidence(ev_, runs)
         n_hi, n_lo = int(np.sum(econf >= 0.5)), int(np.sum(econf < 0.2))
         say("conf", n=len(epos), hi=n_hi, mid=len(epos) - n_hi - n_lo, lo=n_lo)
