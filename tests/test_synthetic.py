@@ -60,6 +60,9 @@ def main():
        "-c:v", "libx264", "-preset", "ultrafast", "-c:a", "copy", "-bsf:a", "aac_adtstoasc", video)
 
     res = core.process(video, log=print, lang="en")
+    assert res["review"]["sources"] == [(res["video"], 0), (res["video"], 1)], res["review"]
+    for z_ in res["review"]["zones"]:
+        assert z_["pc"][0] <= z_["pc"][1] and z_["mic"][0] <= z_["mic"][1]
 
     # convert result tracks back to ADTS packets and compare
     def to_adts(m4a):

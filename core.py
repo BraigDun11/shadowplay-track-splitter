@@ -58,6 +58,7 @@ MSG = {
         "conf": "    border confidence: {hi} of {n} sure, {mid} medium, {lo} doubtful (mostly silence or unclear sound around them)",
         "ev_low": "the border between PC and microphone is a guess here (silence or unclear sound): a short piece of the other track is possible",
         "ev_shift": "the chunk schedule shifted (a chunk of {n} packets instead of {nom}): a click, a cut or swapped bits are possible",
+        "ev_double": "one source delivered {n} packets in a row (two chunks): the tracks may be swapped from here on",
         "ev_vgap": "the video has a hole here: {g:.1f} s of picture missing",
         "vgaps": "    The video itself has {n} hole(s) in its timeline (missing frames, {tot:.1f} min in total) - these are the places where it lags behind the sound:",
         "vgap": "      at {t} (video time): {g:.1f} s of picture missing",
@@ -113,6 +114,7 @@ MSG = {
         "conf": "    уверенность в границах: {hi} из {n} надёжные, {mid} средние, {lo} сомнительные (вокруг тишина или непонятный звук)",
         "ev_low": "граница между PC и микрофоном здесь поставлена наугад (тишина или неясный звук): возможен короткий кусочек чужой дорожки",
         "ev_shift": "расписание кусков сдвинулось (кусок из {n} пакетов вместо {nom}): возможны щелчок, обрыв или перепутанные кусочки",
+        "ev_double": "один источник подряд выдал {n} пакетов (два куска): отсюда дорожки могут оказаться перепутаны",
         "ev_vgap": "в видео здесь дыра: не хватает {g:.1f} с картинки",
         "vgaps": "    В самом видео есть дыры во временной шкале: {n} шт. (не хватает кадров, всего {tot:.1f} мин). Именно в этих местах картинка отстаёт от звука:",
         "vgap": "      около {t} (время видео): не хватает {g:.1f} с картинки",
@@ -823,6 +825,67 @@ def label_runs(lab):
     return [(int(b[k]), int(b[k + 1]), int(lab[b[k]])) for k in range(len(b) - 1)]
 
 
+def track_times(lab, n):
+    """For every source packet: its time (seconds) in the PC track and in the mic track - same cut as
+    build_tracks() makes.  Packets a track does not contain take the time of the nearest one that it has."""
+    pc_t = np.full(n, np.nan)
+    mic_t = np.full(n, np.nan)
+    lab = np.asarray(lab).astype(int)
+    ch = np.flatnonzero(np.diff(lab)) + 1
+    st, en = np.r_[0, ch], np.r_[ch, n]
+    kp = km = 0
+    for b, e in zip(st, en):
+        if lab[b] == 1:
+            pe = n if e >= n else e - 1
+            pc_t[b:pe] = (kp + np.arange(pe - b)) * (FRAME / 48000.0)
+            kp += pe - b
+        else:
+            pb = max(b - 1, 0)
+            seg = (km + np.arange(e - pb)) * (FRAME / 48000.0)
+            tgt = mic_t[pb:e]
+            tgt[np.isnan(tgt)] = seg[np.isnan(tgt)]
+            km += e - pb
+    for a in (pc_t, mic_t):
+        ok = np.flatnonzero(~np.isnan(a))
+        if len(ok):
+            a[:] = np.interp(np.arange(n), ok, a[ok])
+        else:
+            a[:] = 0.0
+    return pc_t, mic_t
+
+
+def review_zones(runs, lab, n, low_edges, odd_items, texts, swap=False, scale=(1.0, 1.0), half=0.5):
+    """Places to listen to, in the time of each finished track: [{'kind','src','text','pc':[t0,t1],'mic':[t0,t1]}]."""
+    pc_t, mic_t = track_times(lab, n)
+    if swap:
+        pc_t, mic_t = mic_t, pc_t
+    cand = [(int(p), "low", texts["low"]) for p in low_edges]
+    cand += [(int(b), "odd", txt) for b, txt in odd_items]
+    cand += [(int(r[0]), "double", texts["double"].format(n=r[1] - r[0])) for r in runs[1:-1] if r[1] - r[0] >= 90]
+    cand.sort()
+    zones, last = [], -10 ** 9
+    for p, kind, text in cand:
+        if p - last < 48:                 # the same place: one zone is enough
+            continue
+        last = p
+        p = min(max(p, 0), n - 1)
+        zones.append({"kind": kind, "src": p, "text": text,
+                      "pc": [max(0.0, pc_t[p] * scale[0] - half), pc_t[p] * scale[0] + half],
+                      "mic": [max(0.0, mic_t[p] * scale[1] - half), mic_t[p] * scale[1] + half]})
+    return zones
+
+
+def decode_pcm(ff, path, aidx=0, start=0.0, dur=None, rate=48000, ch=2):
+    """Decode (a part of) an audio stream to 16-bit samples: numpy array (frames, ch).  [] on failure."""
+    cmd = [ff, "-v", "error", "-ss", "%.3f" % start]
+    if dur is not None:
+        cmd += ["-t", "%.3f" % dur]
+    cmd += ["-i", path, "-map", "0:a:%d" % aidx, "-f", "s16le", "-ac", str(ch), "-ar", str(rate), "-"]
+    r = subprocess.run(cmd, capture_output=True, creationflags=NO_WINDOW)
+    raw = r.stdout[: len(r.stdout) // (2 * ch) * 2 * ch]
+    return np.frombuffer(raw, dtype=np.int16).reshape(-1, ch)
+
+
 def build_tracks(data, frames, runs, n):
     """Cut the interleaved packet stream into two tracks (bit-exact).
 
@@ -1101,6 +1164,9 @@ def process(video, ffmpeg=None, stream=0, swap=False, match_video=False, video_s
         stereo, mono = build_tracks(data, frames, runs, n)
         if swap:
             stereo, mono = mono, stereo
+        rtexts = {"low": M["ev_low"], "double": M["ev_double"]}
+        odd_items = [(b_, M["ev_shift"].format(n=ln_, nom=nomlen[t_])) for b_, ln_, t_ in odd]
+        review_base = os.path.join(reports_dir(), "%s_review%s.json" % (os.path.basename(base), fsuf)) if save_features else None
         suf = unique_suffix(["{base}_fixed{n}.mp4", "{base}_track1_PC{n}.m4a", "{base}_track2_MIC{n}.m4a"],
                             base=base)
         fa, fb = "%s_track1_PC%s.aac" % (base, suf), "%s_track2_MIC%s.aac" % (base, suf)
@@ -1131,8 +1197,13 @@ def process(video, ffmpeg=None, stream=0, swap=False, match_video=False, video_s
                 progress(1.0)
             say("done3", files=", ".join(x for x in (ma, mb) if x))
             ok = True
-            return {"video": None, "pc": ma, "mic": mb, "listen": [], "audio_min": max(dur_a, dur_b) / 60,
-                    "video_min": None}
+            zones = review_zones(runs, lab, n, low_edges[:150], odd_items, rtexts, swap=swap)
+            rv = {"name": os.path.basename(base), "sources": [(ma, 0) if ma else None, (mb, 0) if mb else None],
+                  "zones": zones, "verdict": review_base}
+            lis = sorted([(p_ * FRAME / sr / 2, M["ev_low"]) for p_ in low_edges[:40]] +
+                         [(b_ * FRAME / sr / 2, tx_) for b_, tx_ in odd_items])
+            return {"video": None, "pc": ma, "mic": mb, "listen": lis, "review": rv,
+                    "audio_min": max(dur_a, dur_b) / 60, "video_min": None}
 
         scale = video_scale
         vr = _run([ff, "-i", video, "-map", "0:v:0", "-c", "copy", "-f", "null", "-"], text=True)
@@ -1226,7 +1297,11 @@ def process(video, ffmpeg=None, stream=0, swap=False, match_video=False, video_s
         say("ev_head", n=len(listen))
         for sec_, txt in listen[:150]:
             log("      %s - %s" % (stamp_m(sec_), txt))
-        outputs = {"video": out, "pc": ma, "mic": mb, "listen": listen, "audio_min": max(dur_a, dur_b) / 60,
+        scl = (vdur / dur_a if (fit_audio and vdur and not match_video and dur_a) else 1.0,
+               vdur / dur_b if (fit_audio and vdur and not match_video and dur_b) else 1.0)
+        zones = review_zones(runs, lab, n, low_edges[:150], odd_items, rtexts, swap=swap, scale=scl)
+        rv = {"name": os.path.basename(base), "sources": [(out, 0), (out, 1)], "zones": zones, "verdict": review_base}
+        outputs = {"video": out, "pc": ma, "mic": mb, "listen": listen, "review": rv, "audio_min": max(dur_a, dur_b) / 60,
                    "video_min": (vdur / 60) if vdur else None}
         ok = True
         return outputs

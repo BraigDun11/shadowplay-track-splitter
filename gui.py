@@ -23,6 +23,7 @@ from tkinter import filedialog, messagebox
 from tkinter import font as tkfont
 
 import core
+import review
 import updater
 
 try:  # drag & drop of files into the window (optional)
@@ -32,7 +33,7 @@ except Exception:  # pragma: no cover
     DND_FILES = TkinterDnD = None
     HAVE_DND = False
 
-APP_VERSION = "1.4.29"
+APP_VERSION = "1.4.30"
 
 # Where the "support the author" button leads. Leave empty to hide the button until a page exists.
 DONATE_URL = ""
@@ -129,6 +130,12 @@ UI = {
         "upd_busy": "Wait until the current job finishes.",
         "dev_mode": "Developer mode",
         "dev_hint": "After a run, show the places worth listening to",
+        "rv_opt": "Listening window after the repair",
+        "rv_title": "Listen to the result",
+        "rv_track": "Track {n}",
+        "rv_loading": "Loading the sound...",
+        "rv_hint": "Red places ({n}) are worth a listen: point at one to hear it once",
+        "rv_list": "List",
         "listen_title": "Places worth listening to",
         "listen_none": "Nothing suspicious was found.",
         "copy": "Copy",
@@ -231,6 +238,12 @@ UI = {
         "upd_busy": "Дождитесь окончания текущей работы.",
         "dev_mode": "Режим разработчика",
         "dev_hint": "После обработки показывать места, которые стоит прослушать",
+        "rv_opt": "Окно прослушивания после починки",
+        "rv_title": "Прослушать результат",
+        "rv_track": "Дорожка {n}",
+        "rv_loading": "Загружаю звук...",
+        "rv_hint": "Красные места ({n}) стоит прослушать: наведи курсор, прозвучит один раз",
+        "rv_list": "Список",
         "listen_title": "Что стоит прослушать",
         "listen_none": "Ничего подозрительного не найдено.",
         "copy": "Копировать",
@@ -691,6 +704,11 @@ class App:
         self.settings_open = False
         self.render()
 
+    def toggle_review(self):
+        self.cfg["review"] = not self.cfg.get("review", True)
+        self.save_cfg()
+        self.render()
+
     def toggle_dev(self):
         self.cfg["dev"] = not self.cfg.get("dev")
         self.save_cfg()
@@ -887,11 +905,14 @@ class App:
             else:
                 self.pill(550, 392, 650, 424, t["upd_check"], self.check_update, "upd", fill=BG, font=self.f_small)
         # developer mode
-        self.rrect(110, 460, 670, 536, 24, PANEL)
-        self.checkbox(134, 486, t["dev_mode"], bool(self.cfg.get("dev")), self.toggle_dev, "dev")
+        dev_on = bool(self.cfg.get("dev"))
+        self.rrect(110, 460, 670, 566 if dev_on else 536, 24, PANEL)
+        self.checkbox(134, 486, t["dev_mode"], dev_on, self.toggle_dev, "dev")
         self.text(174, 516, self.fit(t["dev_hint"], self.f_tiny, 470), self.f_tiny, GRAY, "w")
+        if dev_on:
+            self.checkbox(134, 544, t["rv_opt"], self.cfg.get("review", True), self.toggle_review, "review")
         # support
-        if DONATE_URL:
+        if DONATE_URL:                       # (the support card sits below the developer card)
             self.rrect(110, 550, 670, 626, 24, PANEL)
             self.text(134, 574, self.fit(t["support_title"], self.f_small, 400), self.f_small, GRAY, "w")
             self.text(134, 604, self.fit(t["support_hint"], self.f_tiny, 400), self.f_tiny, WHITE, "w")
@@ -1191,7 +1212,7 @@ class App:
                                    log=log, progress=prog, lang=self.lang, save_audio_files=o["save"],
                                    audio_which=o["which"], out_dir=o["out_dir"], audio_only=o["audio_only"],
                                    fit_audio=o["fit"], app_version=APP_VERSION)
-                self.q.put(("listen", (res or {}).get("listen") or []))
+                self.q.put(("listen", ((res or {}).get("listen") or [], (res or {}).get("review"))))
             self.q.put(("done", o["video"]))
         except core.Cancelled:
             self.q.put(("cancelled", o["video"]))
@@ -1279,7 +1300,7 @@ class App:
                     webbrowser.open((self.upd or {}).get("page") or updater.PAGE)
                     dirty = True
                 elif kind == "listen":
-                    self.listen_events = val
+                    self.listen_events, self.review_data = val
                 elif kind == "done":
                     self.state = "done"
                     self.progress = 1.0
@@ -1287,7 +1308,11 @@ class App:
                     self.save_report(val)
                     dirty = True
                     if self.cfg.get("dev") and getattr(self, "listen_events", None) is not None and self.mode == 0:
-                        self.root.after(200, lambda ev=self.listen_events: self.show_listen(ev))
+                        rv = getattr(self, "review_data", None)
+                        if self.cfg.get("review", True) and rv and rv.get("sources"):
+                            self.root.after(200, lambda r_=rv, ev=self.listen_events: review.ReviewWindow(self, r_, ev))
+                        else:
+                            self.root.after(200, lambda ev=self.listen_events: self.show_listen(ev))
                         self.listen_events = None
                 elif kind == "cancelled":
                     self.state = "ready"
