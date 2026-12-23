@@ -53,6 +53,8 @@ MSG = {
         "stretch": "    stretching video by x{s:.4f} to match audio",
         "fit": "    {n} track: tempo changed by x{r:.4f} to match the video length (re-encoded)",
         "ev_head": "    Places worth listening to ({n}; time in the finished video):",
+        "conf": "    border confidence: {hi} of {n} sure, {mid} medium, {lo} doubtful (mostly silence or unclear sound around them)",
+        "ev_low": "the border between PC and microphone is a guess here (silence or unclear sound): a short piece of the other track is possible",
         "ev_shift": "the chunk schedule shifted (a chunk of {n} packets instead of {nom}): a click, a cut or swapped bits are possible",
         "ev_vgap": "the video has a hole here: {g:.1f} s of picture missing",
         "vgaps": "    The video itself has {n} hole(s) in its timeline (missing frames, {tot:.1f} min in total) - these are the places where it lags behind the sound:",
@@ -104,6 +106,8 @@ MSG = {
         "stretch": "    растягиваю видео в {s:.4f} раза, чтобы совпало со звуком",
         "fit": "    дорожка {n}: темп изменён в {r:.4f} раза, чтобы совпало с длиной видео (перекодирование)",
         "ev_head": "    Места, которые стоит прослушать ({n}; время в готовом видео):",
+        "conf": "    уверенность в границах: {hi} из {n} надёжные, {mid} средние, {lo} сомнительные (вокруг тишина или непонятный звук)",
+        "ev_low": "граница между PC и микрофоном здесь поставлена наугад (тишина или неясный звук): возможен короткий кусочек чужой дорожки",
         "ev_shift": "расписание кусков сдвинулось (кусок из {n} пакетов вместо {nom}): возможны щелчок, обрыв или перепутанные кусочки",
         "ev_vgap": "в видео здесь дыра: не хватает {g:.1f} с картинки",
         "vgaps": "    В самом видео есть дыры во временной шкале: {n} шт. (не хватает кадров, всего {tot:.1f} мин). Именно в этих местах картинка отстаёт от звука:",
@@ -381,6 +385,7 @@ def download_ffmpeg(progress=None, urls=None, cancelled=None):
     raise OSError(str(last))
 
 
+ALGO = "segment-dp + levels (sparse stereo) + edge confidence"
 FFMPEG_LATEST_URL = "https://www.gyan.dev/ffmpeg/builds/release-version"
 FFMPEG_GITHUB_API = "https://api.github.com/repos/GyanD/codexffmpeg/releases/latest"   # same builds, fast CDN
 
@@ -658,18 +663,10 @@ def lattice_labels(s, m, P, Lm, mono_pc=False, switch_cost=150.0, progress=None)
     return (~mono_lab).astype(np.int8)
 
 
-def segment_labels(s, m, P, Lm, mono_pc=False, prior=None, lmin=8, progress=None):
-    """Label of every packet: 1 = stereo (PC), 0 = mono (mic), plus the list of chunks.
-
-    The recording is cut into alternating chunks (PC, mic, PC, ...).  A chunk normally has the
-    nominal length (P - Lm packets for PC, Lm for the mic) but may be a few packets longer or
-    shorter, or span two chunks when the other track delivered nothing in between.  Dynamic
-    programming picks the cut that agrees best with the signal; every deviation from the nominal
-    length costs `lam` per packet (`jump` extra for each additional chunk).  Where the signal says
-    nothing (silence) the nominal rhythm simply goes on."""
+def _evidence(s, m, mono_pc):
+    """Per-packet vote: > 0 for PC, < 0 for the microphone, 0 = says nothing (digital silence, unclear).
+    Returns (votes, stereo_rich)."""
     n = len(s)
-    nom = {1: P - Lm, 0: Lm}
-    lam, jump = (1.0, 20.0) if mono_pc else (0.5, 10.0)
     stereo_rich = float(np.mean(s > 1.0)) >= STEREO_RICH
     e = np.zeros(n)
     e[s > 1.0] = 1.0                                   # stereo: PC
@@ -691,6 +688,22 @@ def segment_labels(s, m, P, Lm, mono_pc=False, prior=None, lmin=8, progress=None
             mic_like = ((s >= fp - 0.03) & (m > 20)) | ((s >= fp - 0.01) & (m >= 3))
             low = s < 0.5
             e[low] -= 0.1 * np.where(mic_like, 1.0, np.where(s <= fp - 0.12, -1.0, 0.0))[low]
+    return e, stereo_rich
+
+
+def segment_labels(s, m, P, Lm, mono_pc=False, prior=None, lmin=8, progress=None):
+    """Label of every packet: 1 = stereo (PC), 0 = mono (mic), plus the list of chunks.
+
+    The recording is cut into alternating chunks (PC, mic, PC, ...).  A chunk normally has the
+    nominal length (P - Lm packets for PC, Lm for the mic) but may be a few packets longer or
+    shorter, or span two chunks when the other track delivered nothing in between.  Dynamic
+    programming picks the cut that agrees best with the signal; every deviation from the nominal
+    length costs `lam` per packet (`jump` extra for each additional chunk).  Where the signal says
+    nothing (silence) the nominal rhythm simply goes on."""
+    n = len(s)
+    nom = {1: P - Lm, 0: Lm}
+    lam, jump = (1.0, 20.0) if mono_pc else (0.5, 10.0)
+    e, stereo_rich = _evidence(s, m, mono_pc)
     if prior is not None and not stereo_rich:
         # little stereo sound to go by: stay close to the coarse labelling, only its borders may move
         e = e + PRIOR_W * (2.0 * prior - 1.0)
@@ -735,6 +748,25 @@ def segment_labels(s, m, P, Lm, mono_pc=False, prior=None, lmin=8, progress=None
         t = 1 - t
     runs.reverse()
     return lab, runs
+
+
+def edge_confidence(e, runs, win=8):
+    """How well the packets around every border between two runs agree with the border.
+    Returns (positions, confidence 0..1, informative packet count): a border is trustworthy when many
+    packets around it vote (not silence) and they vote for the side it puts them on."""
+    pos, conf, info = [], [], []
+    for (b0, e0, t0), (b1, e1, t1) in zip(runs[:-1], runs[1:]):
+        p = e0
+        w0, w1 = min(win, e0 - b0), min(win, e1 - b1)
+        left = e[p - w0:p] * (1.0 if t0 == 1 else -1.0)
+        right = e[p:p + w1] * (1.0 if t1 == 1 else -1.0)
+        v = np.r_[left, right]
+        inf = int(np.sum(np.abs(v) >= 0.3))
+        c = float(np.sum(v[np.abs(v) >= 0.3])) / inf if inf else 0.0
+        pos.append(p)
+        conf.append(max(0.0, c) * min(1.0, inf / 6.0))
+        info.append(inf)
+    return np.array(pos, dtype=np.int64), np.array(conf), np.array(info, dtype=np.int64)
 
 
 def odd_chunks(runs, P, Lm, tol=3):
@@ -902,7 +934,7 @@ def extract_tracks(video, ffmpeg=None, keep=0, save_others=True, save_kept=False
 # ------------------------------------------------------------------ main
 def process(video, ffmpeg=None, stream=0, swap=False, match_video=False, video_scale=1.0,
             save_features=True, log=print, progress=None, lang="en", save_audio_files=True,
-            audio_which="both", out_dir=None, audio_only=False, fit_audio=False):
+            audio_which="both", out_dir=None, audio_only=False, fit_audio=False, app_version=None):
     """Split the interleaved audio of `video`. Returns a dict with output paths."""
     M = MSG.get(lang, MSG["en"])
 
@@ -988,6 +1020,11 @@ def process(video, ffmpeg=None, stream=0, swap=False, match_video=False, video_s
         lab, runs = segment_labels(s, m, P, Lm, mono_pc=mono_pc, prior=coarse, progress=prog(0.6, 0.75))
 
         nomlen = {1: P - Lm, 0: Lm}
+        ev_, _ = _evidence(s, m, mono_pc)
+        epos, econf, einfo = edge_confidence(ev_, runs)
+        n_hi, n_lo = int(np.sum(econf >= 0.5)), int(np.sum(econf < 0.2))
+        say("conf", n=len(epos), hi=n_hi, mid=len(epos) - n_hi - n_lo, lo=n_lo)
+        low_edges = [int(p_) for p_, c_ in sorted(zip(epos, econf), key=lambda x: x[1])[:n_lo] if c_ < 0.2]
         odd = odd_chunks(runs, P, Lm)
         say("s4", n=len(odd))
         for b_, _, _ in odd[:15]:
@@ -1001,6 +1038,18 @@ def process(video, ffmpeg=None, stream=0, swap=False, match_video=False, video_s
         if (a_st < 90 or a_mo < 40) and not mono_pc:
             say("low_agree")
 
+        if save_features:       # what the program decided, and with which program: for comparing versions
+            import json
+            import time as _t
+            meta = {"app": app_version, "algo": ALGO, "ffmpeg": ".".join(map(str, ffmpeg_version(ff) or ())),
+                    "mono_pc": bool(mono_pc), "period": int(P), "mic_len": int(Lm), "packets": int(n),
+                    "swap": bool(swap), "match_video": bool(match_video), "fit_audio": bool(fit_audio),
+                    "audio_only": bool(audio_only), "date": _t.strftime("%Y-%m-%d %H:%M:%S")}
+            np.savez_compressed(feat, s=s.astype(np.float16), m=m.astype(np.float16),
+                                L=np.array([ln for _, ln in frames], dtype=np.uint16),
+                                H=np.array([list(bytes(data[o + 7:o + 11]).ljust(4, b"\0")) for o, _ in frames], dtype=np.uint8),
+                                labels=lab.astype(np.uint8), edge_pos=epos, edge_conf=econf.astype(np.float16),
+                                edge_info=einfo, meta=np.array(json.dumps(meta)))
         stereo, mono = build_tracks(data, frames, runs, n)
         if swap:
             stereo, mono = mono, stereo
@@ -1084,6 +1133,8 @@ def process(video, ffmpeg=None, stream=0, swap=False, match_video=False, video_s
                 say("vgaps0", n=nfr, f=fps, e=nfr / fps / 60.0)
 
         listen = []                                   # (seconds in the finished video, text)
+        for p_ in low_edges[:40]:
+            listen.append((p_ * FRAME / sr / 2, M["ev_low"]))
         for b_, ln_, t_ in odd:
             listen.append((b_ * FRAME / sr / 2, M["ev_shift"].format(n=ln_, nom=nomlen[t_])))
         if vg and vg[2]:

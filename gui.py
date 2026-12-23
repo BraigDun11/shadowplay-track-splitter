@@ -32,7 +32,7 @@ except Exception:  # pragma: no cover
     DND_FILES = TkinterDnD = None
     HAVE_DND = False
 
-APP_VERSION = "1.4.26"
+APP_VERSION = "1.4.27"
 
 # Where the "support the author" button leads. Leave empty to hide the button until a page exists.
 DONATE_URL = ""
@@ -1190,7 +1190,7 @@ class App:
                 res = core.process(o["video"], ffmpeg=o["ffmpeg"], swap=o["swap"], match_video=o["stretch"],
                                    log=log, progress=prog, lang=self.lang, save_audio_files=o["save"],
                                    audio_which=o["which"], out_dir=o["out_dir"], audio_only=o["audio_only"],
-                                   fit_audio=o["fit"])
+                                   fit_audio=o["fit"], app_version=APP_VERSION)
                 self.q.put(("listen", (res or {}).get("listen") or []))
             self.q.put(("done", o["video"]))
         except core.Cancelled:
