@@ -53,6 +53,7 @@ MSG = {
         "stretch": "    stretching video by x{s:.4f} to match audio",
         "fit": "    {n} track: tempo changed by x{r:.4f} to match the video length (re-encoded)",
         "ev_head": "    Places worth listening to ({n}; time in the finished video):",
+        "graph": "    graph of the cut (open in a browser): {path}",
         "snap": "    borders moved onto the edge of PC silence: {n}",
         "conf": "    border confidence: {hi} of {n} sure, {mid} medium, {lo} doubtful (mostly silence or unclear sound around them)",
         "ev_low": "the border between PC and microphone is a guess here (silence or unclear sound): a short piece of the other track is possible",
@@ -107,6 +108,7 @@ MSG = {
         "stretch": "    растягиваю видео в {s:.4f} раза, чтобы совпало со звуком",
         "fit": "    дорожка {n}: темп изменён в {r:.4f} раза, чтобы совпало с длиной видео (перекодирование)",
         "ev_head": "    Места, которые стоит прослушать ({n}; время в готовом видео):",
+        "graph": "    график разделения (открыть в браузере): {path}",
         "snap": "    границ передвинуто к краю тишины ПК: {n}",
         "conf": "    уверенность в границах: {hi} из {n} надёжные, {mid} средние, {lo} сомнительные (вокруг тишина или непонятный звук)",
         "ev_low": "граница между PC и микрофоном здесь поставлена наугад (тишина или неясный звук): возможен короткий кусочек чужой дорожки",
@@ -1089,6 +1091,13 @@ def process(video, ffmpeg=None, stream=0, swap=False, match_video=False, video_s
                                 H=np.array([list(bytes(data[o + 7:o + 11]).ljust(4, b"\0")) for o, _ in frames], dtype=np.uint8),
                                 labels=lab.astype(np.uint8), edge_pos=epos, edge_conf=econf.astype(np.float16),
                                 edge_info=einfo, meta=np.array(json.dumps(meta)))
+            try:                # a picture of the cut: open it in any browser
+                import graph as _graph
+                gpath = os.path.join(rd_, "%s_graph%s.html" % (bn_, fsuf))
+                _graph.make_html(gpath, s, m, lab, epos, econf, os.path.basename(base) + "  (" + str(app_version) + ")")
+                say("graph", path=gpath)
+            except Exception:
+                pass
         stereo, mono = build_tracks(data, frames, runs, n)
         if swap:
             stereo, mono = mono, stereo
