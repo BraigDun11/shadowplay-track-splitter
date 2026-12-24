@@ -66,10 +66,13 @@ def main():
     w.wheel(-1, e2); assert abs((w.v1 - w.v0) - before) < 1e-6
     w.toggle_list(); assert w.list_open; w.win.update(); w.set_tab(1); w.win.update(); w.toggle_list()
     # own mark from in-out, removed by a right click
-    n0 = len(w.zones); w.active = [True, False]; w.pos = 4.0; key("i"); w.pos = 6.0; key("o"); w.add_user_zone()
-    assert len(w.zones) == n0 + 1 and w.zones[-1]["st"] == ["user", "none"]
-    e3 = E(); e3.x, e3.y = int(w.tx(5.0)), rows[0] + 10; w.on_right(e3); assert len(w.zones) == n0
-    w.add_user_zone()
+    n0 = len(w.zones); w.active = [False, True]; w.pos = 4.0; key("i"); w.pos = 6.0; key("o")
+    assert w.mark_track == 1, w.mark_track                       # the mark goes to the track that is listened to
+    e3 = E(); e3.x, e3.y = int(w.tx(5.0)), rows[1] + 10; e3.state = 0
+    w.on_right(e3)                                               # right click on the field -> own (orange) place
+    assert len(w.zones) == n0 + 1 and w.zones[-1]["st"] == ["none", "user"] and w.mark_in is None
+    w.on_right(e3); assert len(w.zones) == n0                      # right click on it again takes it away
+    w.pos = 4.0; key("i"); w.pos = 6.0; key("o"); w.on_right(e3)
     w.rv["report"] = os.path.join(d, "r.txt"); open(w.rv["report"], "w").write("x")
     w.make_report()
     import zipfile; zs = [f for f in os.listdir(d) if f.endswith(".zip")]; assert zs, os.listdir(d)

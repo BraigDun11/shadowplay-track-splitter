@@ -38,7 +38,7 @@ class ReviewWindow:
         self.t, self.k = app.t, app.k
         self.ff = app.ffmpeg
         self.col = dict(bg="#131313", panel="#363636", green="#55D900", white="#FFFFFF", gray="#9A9A9A",
-                        red="#FF3B3B", blue="#4D8DFF", hot_red="#7A3333", hot_blue="#2F4C85", side="#222222", orange="#FFA94D")
+                        red="#FF3B3B", blue="#4D8DFF", hot_red="#7A3333", hot_blue="#2F4C85", side="#222222", orange="#FFA94D", hot_orange="#7A5A2A")
         self.events = events or []
         self.src = review.get("sources") or []
         self.zones = [dict(z, st=["new", "new"], id=i) for i, z in enumerate(review.get("zones") or [])]
@@ -50,6 +50,9 @@ class ReviewWindow:
         self.active = [True, False]
         self.pos = 0.0
         self.mark_in = self.mark_out = None
+        self.mark_track = 0                         # the in-out field lives on one track
+        self.last_track = 0
+        self.dim = None
         self.v0, self.v1 = 0.0, 1.0
         self.total = 1.0
         self.playing = False
@@ -71,7 +74,7 @@ class ReviewWindow:
         self.win.configure(bg=self.col["bg"])
         self.win.geometry("%dx%d+%d+%d" % (int(1000 * k), int(600 * k), app.root.winfo_x() + int(30 * k),
                                            app.root.winfo_y() + int(30 * k)))
-        self.win.minsize(int(700 * k), int(480 * k))
+        self.win.minsize(int(960 * k), int(520 * k))
         self.cv = tk.Canvas(self.win, bg=self.col["bg"], highlightthickness=0, bd=0)
         self.cv.pack(fill="both", expand=True)
         self.cv.focus_set()
@@ -202,7 +205,8 @@ class ReviewWindow:
             blk = seg[idx[j]:ends[j]]
             pk = float(blk.max()) if len(blk) else 0.0
             hh = min(ph * 0.46, max(1.0, pk * scale))
-            self.cv.create_line(cols[j], mid - hh, cols[j], mid + hh, fill=colr, width=max(2, int(2 * k)))
+            xc = cols[j] + step // 2                 # the bar stands in the middle of the time it shows
+            self.cv.create_line(xc, mid - hh, xc, mid + hh, fill=colr, width=max(2, int(2 * k)))
 
     def shown(self, z, i):
         """Is the place `z` still marked (red / orange) on track i?"""
@@ -214,12 +218,13 @@ class ReviewWindow:
             if not self.shown(z, i):
                 continue
             hot = self.hover and self.hover[0] == "zone" and self.hover[1] == i and self.hover[2]["id"] == z["id"]
-            if hot or (self.zone_play is not None and self.zone_play["id"] == z["id"] and self.zone_track == i):
+            if hot or z["kind"] == "user" or (self.zone_play is not None and self.zone_play["id"] == z["id"] and self.zone_track == i):
                 a, b = z["pc" if i == 0 else "mic"]
                 if b >= self.v0 and a <= self.v1:
                     self.cv.create_rectangle(max(x0, self.tx(a)), top, min(x1, self.tx(b)), top + ph,
-                                             fill=self.col["hot_red"], outline="")
-        if self.hover and self.hover[0] == "band" and self.band():
+                                             fill=self.col["hot_orange"] if z["kind"] == "user" else self.col["hot_red"],
+                                             outline="")
+        if self.hover and self.hover[0] == "band" and self.band() and i == self.mark_track:
             xa, xb = self.band()
             self.cv.create_rectangle(max(x0, xa), top, min(x1, xb), top + ph, fill=self.col["hot_blue"], outline="")
 
@@ -242,12 +247,12 @@ class ReviewWindow:
                                         width=max(1, int(self.k)))
 
     def draw_marks(self, x0, x1, rows, ph):
-        y0, y1 = rows[0], rows[1] + ph
+        y0, y1 = rows[self.mark_track], rows[self.mark_track] + ph
         for v, name in ((self.mark_in, "in"), (self.mark_out, "out")):
             if v is not None and self.v0 <= v <= self.v1:
                 x = self.tx(v)
-                self.cv.create_line(x, y0 - 6, x, y1 + 6, fill=self.col["blue"], width=2)
-                self.cv.create_text(x + 4, y0 - 12, text=name, fill=self.col["blue"], font=self.app.f_tiny, anchor="w")
+                self.cv.create_line(x, y0 - 4, x, y1 + 4, fill=self.col["blue"], width=2)
+                self.cv.create_text(x + 4, y0 - 8, text=name, fill=self.col["blue"], font=self.app.f_tiny, anchor="w")
 
     def draw_head(self):
         self.cv.delete("head")
@@ -266,53 +271,53 @@ class ReviewWindow:
 
     def pill(self, x1, y1, x2, y2, label, fn, fill=None, color=None, font=None):
         self.round(x1, y1, x2, y2, int((y2 - y1) / 2), fill or self.col["panel"])
-        if label:
+        if label:                                       # one font for every button label
             self.cv.create_text((x1 + x2) / 2, (y1 + y2) / 2, text=label, fill=color or self.col["white"],
-                                font=font or self.app.f_small)
-        self.hits.append((x1, y1, x2, y2, fn))
+                                font=font or self.app.f_med)
+        if fn:
+            self.hits.append((x1, y1, x2, y2, fn))
 
     def draw_buttons(self, w, h):
         k = self.k
         cy = h - int(48 * k)
-        bw, bh, gap = int(78 * k), int(50 * k), int(12 * k)
-        play_w = int(150 * k)
-        total = 2 * bw + play_w + 2 * bw + 4 * gap
+        bw, bh, gap = int(84 * k), int(46 * k), int(12 * k)      # all the buttons are the same size
+        y1, y2 = cy - bh // 2, cy + bh // 2
+        play_w = int(120 * k)
+        total = 4 * bw + play_w + 4 * gap
         x = (w - total) // 2
-        self.pill(x, cy - bh // 2, x + bw, cy + bh // 2, "in", self.set_in, font=self.app.f_big)
+        self.pill(x, y1, x + bw, y2, "in", self.set_in)
         x += bw + gap
-        self.pill(x, cy - bh // 2, x + bw, cy + bh // 2, "out", self.set_out, font=self.app.f_big)
+        self.pill(x, y1, x + bw, y2, "out", self.set_out)
         x += bw + gap
-        self.pill(x, cy - bh // 2, x + play_w, cy + bh // 2, "", self.toggle_play, fill=self.col["green"])
-        px, s = x + play_w / 2, 8 * k               # the icon is drawn, so that both look the same size
+        self.pill(x, y1, x + play_w, y2, "", self.toggle_play, fill=self.col["green"])
+        px, s = x + play_w / 2, 7 * k                # the icon is drawn, so that both look the same size
         if self.playing:
             self.cv.create_rectangle(px - s, cy - s, px + s, cy + s, fill=self.col["bg"], outline=self.col["bg"])
         else:
             self.cv.create_polygon(px - s * 0.8, cy - s * 1.1, px - s * 0.8, cy + s * 1.1, px + s * 1.1, cy,
                                    fill=self.col["bg"], outline=self.col["bg"])
         x += play_w + gap
-        self.pill(x, cy - bh // 2, x + bw, cy + bh // 2, "+", lambda: self.zoom(2.0), font=self.app.f_big)
+        self.pill(x, y1, x + bw, y2, "+", lambda: self.zoom(2.0))
         x += bw + gap
-        self.pill(x, cy - bh // 2, x + bw, cy + bh // 2, "–", lambda: self.zoom(0.5), font=self.app.f_big)
-        both = self.mark_in is not None and self.mark_out is not None and self.mark_out > self.mark_in
-        if both:                                       # own mark from the in-out field
-            self.pill(x + bw + gap, cy - bh // 2, x + bw + gap + int(110 * k), cy + bh // 2, self.t["rv_mark"],
-                      self.add_user_zone, fill=self.col["panel"], color=self.col["orange"])
-        if self.cur:                                   # verdict buttons for the place that was just heard
-            lx = int(28 * k)
-            self.cv.create_text(lx, cy - int(34 * k), anchor="w", fill=self.col["gray"], font=self.app.f_tiny,
-                                text=self.t["rv_track"].format(n=self.cur[1] + 1) + ": " + self.cur[0]["text"][:70])
-            self.pill(lx, cy - bh // 2, lx + int(80 * k), cy + bh // 2, "fix", lambda: self.verdict("fix"),
-                      fill=self.col["green"], color=self.col["bg"])
-            self.pill(lx + int(92 * k), cy - bh // 2, lx + int(190 * k), cy + bh // 2, "ignore",
-                      lambda: self.verdict("ignore"))
+        self.pill(x, y1, x + bw, y2, "–", lambda: self.zoom(0.5))
+        # left: fix / ignore (always there; they work when a place has just been listened to)
+        lx = int(28 * k)
+        ready = self.cur is not None
+        if ready:
+            txt = self.t["rv_track"].format(n=self.cur[1] + 1) + ": " + self.cur[0]["text"][:80]
         else:
             n_new = sum(1 for z in self.zones for i in range(2) if self.src[i] and z["st"][i] == "new")
-            if n_new:
-                self.cv.create_text(int(28 * k), cy - int(34 * k), anchor="w", fill=self.col["gray"], font=self.app.f_tiny,
-                                    text=self.t["rv_hint"].format(n=n_new))
-        self.pill(w - int(130 * k), cy - bh // 2, w - int(28 * k), cy + bh // 2, self.t["rv_list"], self.toggle_list)
-        self.pill(w - int(250 * k), cy - bh // 2, w - int(142 * k), cy + bh // 2, self.t["rv_report"], self.make_report,
-                  fill=self.col["panel"])
+            txt = self.t["rv_hint"].format(n=n_new) if n_new else ""
+        if txt:
+            self.cv.create_text(lx, cy - int(36 * k), anchor="w", fill=self.col["gray"], font=self.app.f_tiny, text=txt)
+        self.pill(lx, y1, lx + bw, y2, "fix", (lambda: self.verdict("fix")) if ready else None,
+                  fill=self.col["green"] if ready else self.col["panel"],
+                  color=self.col["bg"] if ready else self.col["gray"])
+        self.pill(lx + bw + gap, y1, lx + 2 * bw + gap, y2, "ignore", (lambda: self.verdict("ignore")) if ready else None,
+                  color=self.col["white"] if ready else self.col["gray"])
+        # right: report and list
+        self.pill(w - int(28 * k) - bw, y1, w - int(28 * k), y2, self.t["rv_list"], self.toggle_list)
+        self.pill(w - int(28 * k) - 2 * bw - gap, y1, w - int(28 * k) - bw - gap, y2, self.t["rv_report"], self.make_report)
 
     # ------------------------------------------------------------ the list of places (a panel on the right)
     def list_lines(self, i):
@@ -326,6 +331,24 @@ class ReviewWindow:
         out.sort(key=lambda x: (x[0]["pc" if i == 0 else "mic"][0]))
         return out
 
+    def draw_dim(self, w, h):
+        """A solid half-transparent black layer over the whole window."""
+        try:
+            if not self.dim or self.dim[0] != (w, h):
+                import base64
+                import struct
+                import zlib
+                raw = b"\x00" + bytes([0, 0, 0, 150])
+                def chunk(t, d):
+                    return struct.pack(">I", len(d)) + t + d + struct.pack(">I", zlib.crc32(t + d) & 0xffffffff)
+                png = (b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", struct.pack(">IIBBBBB", 1, 1, 8, 6, 0, 0, 0)) +
+                       chunk(b"IDAT", zlib.compress(raw)) + chunk(b"IEND", b""))
+                one = tk.PhotoImage(data=base64.b64encode(png))
+                self.dim = ((w, h), one.zoom(w, h), one)
+            self.cv.create_image(0, 0, image=self.dim[1], anchor="nw")
+        except tk.TclError:
+            self.cv.create_rectangle(0, 0, w, h, fill="#0A0A0A", outline="", stipple="gray50")
+
     def list_geom(self, w, h):
         k = self.k
         pw = int(max(340 * k, w * 0.38))
@@ -335,23 +358,12 @@ class ReviewWindow:
 
     def draw_list(self, w, h):
         k, col, c = self.k, self.col, self.cv
-        c.create_rectangle(0, 0, w, h, fill="#000000", outline="", stipple="gray50")     # darkens the player
+        self.draw_dim(w, h)                                                              # darkens the player
+        self.hits = []                                                                   # nothing below the list can be clicked
         pw, px0, px1, py0, py1, head, foot = self.list_geom(w, h)
         self.round(px0, py0, px1, py1, int(18 * k), col["side"])
         self.panel = (px0, py0, px1, py1)
-        c.create_text(px0 + int(18 * k), py0 + int(24 * k), anchor="w", text=self.t["listen_title"], fill=col["white"],
-                      font=self.app.f_med)
-        # tabs: one per track
         tw = (pw - int(36 * k) - int(10 * k)) // 2
-        for i in range(2):
-            lines = self.list_lines(i)
-            todo = sum(1 for z, *_ in lines if z["st"][i] == "new")
-            x1 = px0 + int(18 * k) + i * (tw + int(10 * k))
-            on = self.list_tab == i
-            self.pill(x1, py0 + int(50 * k), x1 + tw, py0 + int(88 * k),
-                      "%s  (%d)" % (self.t["rv_track"].format(n=i + 1), todo),
-                      lambda i=i: self.set_tab(i), fill=col["green"] if on else col["panel"],
-                      color=col["bg"] if on else col["white"])
         lines = self.list_lines(self.list_tab)
         item_h = int(78 * k)
         total = len(lines) * item_h
@@ -361,7 +373,7 @@ class ReviewWindow:
         y = py0 + head - self.list_off
         tx1 = px1 - int(30 * k)
         for z, i, head_t, text, st in lines:
-            if y >= py0 + head - 1 and y + item_h <= py1 - foot + 1:
+            if y + item_h > py0 + head and y < py1 - foot:       # partly hidden rows are cut by the masks below
                 c.create_text(px0 + int(18 * k), y + int(8 * k), anchor="nw", text=head_t,
                               fill=col["orange"] if z["kind"] == "user" else col["white"], font=self.app.f_tiny)
                 c.create_text(px0 + int(18 * k), y + int(28 * k), anchor="nw", text=text[:170],
@@ -374,7 +386,10 @@ class ReviewWindow:
                                   lambda z=z, i=i: self.jump(z, i)))
             y += item_h
         # mask the rows that are cut by the header / footer, then draw them again on top
-        c.create_rectangle(px0, py0 + int(46 * k), px1, py0 + head - 1, fill=col["side"], outline="")
+        self.round(px0, py0, px1, py0 + head, int(18 * k), col["side"])
+        c.create_rectangle(px0, py0 + int(18 * k), px1, py0 + head - 1, fill=col["side"], outline="")
+        c.create_text(px0 + int(18 * k), py0 + int(24 * k), anchor="w", text=self.t["listen_title"], fill=col["white"],
+                      font=self.app.f_med)
         c.create_rectangle(px0, py1 - foot, px1, py1 - int(18 * k), fill=col["side"], outline="")
         self.round(px0, py1 - foot - int(10 * k), px1, py1, int(18 * k), col["side"])
         for i in range(2):
@@ -401,7 +416,6 @@ class ReviewWindow:
         else:
             self.sbar = None
         by0, by1 = py1 - foot + int(8 * k), py1 - int(14 * k)
-        self.pill(px0 + int(18 * k), by0, px0 + int(18 * k) + int(150 * k), by1, self.t["copy"], self.copy_list)
         self.pill(px1 - int(18 * k) - int(120 * k), by0, px1 - int(18 * k), by1, self.t["close"], self.toggle_list,
                   fill=col["green"], color=col["bg"])
 
@@ -446,22 +460,27 @@ class ReviewWindow:
 
     # ------------------------------------------------------------ own marks and the report
     def add_user_zone(self):
+        """Right click on the in-out field: it becomes an own (orange) place on that track."""
         a, b = self.mark_in, self.mark_out
         if a is None or b is None or b <= a:
             return
-        tr = [i for i in (0, 1) if self.active[i] and self.src[i]]
-        if not tr:
-            return
-        st = ["user" if i in tr else "none" for i in range(2)]
+        t = self.mark_track
+        st = ["user" if i == t else "none" for i in range(2)]
         self.zones.append({"kind": "user", "src": -1, "text": self.t["rv_owntext"], "pc": [a, b], "mic": [a, b],
-                           "only": tr, "st": st, "id": self.next_id})
+                           "only": [t], "st": st, "id": self.next_id})
         self.next_id += 1
+        self.mark_in = self.mark_out = None
         self.save()
         self.redraw()
 
     def on_right(self, e):
+        if self.loading or self.list_open:
+            return
+        if self.over_band(e.x, e.y):
+            self.add_user_zone()
+            return
         zh = self.zone_at(e.x, e.y)
-        if zh and zh[2]["kind"] == "user":              # a right click removes an own mark
+        if zh and zh[2]["kind"] == "user":              # a right click on an own mark takes it away
             self.zones.remove(zh[2])
             self.hover = None
             self.save()
@@ -514,7 +533,8 @@ class ReviewWindow:
     def over_band(self, x, y):
         b = self.band()
         _, _, x0, x1, ph, rows = self.layout()
-        return bool(b and b[0] <= x <= b[1] and x0 <= x <= x1 and rows[0] <= y <= rows[1] + ph)
+        t = self.mark_track
+        return bool(b and b[0] <= x <= b[1] and x0 <= x <= x1 and rows[t] <= y <= rows[t] + ph)
 
     def set_hover(self, hv):
         old = self.hover
@@ -562,7 +582,7 @@ class ReviewWindow:
                 self.redraw()
                 return
             if self.over_band(e.x, e.y):               # click on the in-out field: play it (continuously)
-                self.play(self.mark_in, self.mark_out)
+                self.play(self.mark_in, self.mark_out, tracks=[self.mark_track])
                 self.pl_loop = True
                 self.redraw()
                 return
@@ -604,6 +624,8 @@ class ReviewWindow:
 
     def on_key(self, e):
         ch, ks = (e.char or "").lower(), e.keysym
+        if self.list_open and ks != "Escape":
+            return "break"
         if ks == "space":
             self.toggle_play()
         elif ch in ("i", "ш"):
@@ -619,8 +641,13 @@ class ReviewWindow:
         elif ks == "Escape":
             if self.list_open:
                 self.toggle_list()
-            else:
+            elif self.mark_in is not None or self.mark_out is not None:
                 self.mark_in = self.mark_out = None
+                self.redraw()
+            elif self.hover and self.hover[0] == "zone" and self.hover[2]["kind"] == "user":
+                self.zones.remove(self.hover[2])
+                self.hover = None
+                self.save()
                 self.redraw()
         return "break"
 
@@ -633,13 +660,26 @@ class ReviewWindow:
             self.play(self.pos)
         self.redraw()
 
+    def mark_target(self):
+        """The track the in-out field goes to: the one that is being listened to (even if it is switched off)."""
+        on = [i for i in (0, 1) if self.active[i] and self.src[i]]
+        return on[0] if on else self.last_track
+
     def set_in(self):
+        t = self.mark_target()
+        if t != self.mark_track:
+            self.mark_out = None
+        self.mark_track = self.last_track = t
         self.mark_in = self.pos
         if self.mark_out is not None and self.mark_out <= self.mark_in:
             self.mark_out = None
         self.redraw()
 
     def set_out(self):
+        t = self.mark_target()
+        if t != self.mark_track:
+            self.mark_in = None
+        self.mark_track = self.last_track = t
         if self.pos > (self.mark_in or 0.0):
             self.mark_out = self.pos
         self.redraw()
@@ -788,7 +828,7 @@ class ReviewWindow:
                     if self.c_end < self.pl_end - 0.02:
                         self.chunk(self.c_end)
                     elif self.pl_loop and self.mark_in is not None and self.mark_out is not None:
-                        self.play(self.mark_in, self.mark_out)
+                        self.play(self.mark_in, self.mark_out, tracks=self.pl_tracks)
                         self.pl_loop = True
                     else:
                         self.pos = min(self.pos, self.pl_end)
