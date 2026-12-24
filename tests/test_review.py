@@ -38,7 +38,12 @@ def main():
     class E: pass
     e = E(); e.x, e.y = x, y
     w.on_motion(e)
-    assert w.hover and w.hover[1]["id"] == 0
+    assert w.hover and w.hover[0] == "zone" and w.hover[2]["id"] == 0
+    time.sleep(0.5); root.update()
+    assert not w.playing, "hovering must not play"
+    e.state = 0
+    w.on_down(e)
+    assert w.playing and w.zone_play is not None
     t0 = time.time()
     while w.cur is None and time.time() - t0 < 10:
         root.update(); time.sleep(0.03)
@@ -54,6 +59,13 @@ def main():
     span = w.v1 - w.v0
     key("+"); assert (w.v1 - w.v0) < span
     key("-"); assert abs((w.v1 - w.v0) - span) < 1e-6
+    # Alt + wheel zooms around the cursor, the wheel moves, the list opens inside the window
+    e2 = E(); e2.x, e2.y, e2.state = int(w.tx(5.0)), rows[0] + 10, review.ALT_MASK
+    before = w.v1 - w.v0
+    w.wheel(1, e2); assert (w.v1 - w.v0) < before
+    w.wheel(-1, e2); assert abs((w.v1 - w.v0) - before) < 1e-6
+    w.toggle_list(); assert w.list_open; w.win.update(); w.toggle_list()
+    w.set_pos(999); assert w.pos <= w.v1
     key("2"); assert w.active == [True, True]
     key(" ", "space")
     t0 = time.time()

@@ -33,7 +33,7 @@ except Exception:  # pragma: no cover
     DND_FILES = TkinterDnD = None
     HAVE_DND = False
 
-APP_VERSION = "1.4.30"
+APP_VERSION = "1.4.31"
 
 # Where the "support the author" button leads. Leave empty to hide the button until a page exists.
 DONATE_URL = ""
@@ -134,7 +134,11 @@ UI = {
         "rv_title": "Listen to the result",
         "rv_track": "Track {n}",
         "rv_loading": "Loading the sound...",
-        "rv_hint": "Red places ({n}) are worth a listen: point at one to hear it once",
+        "rv_hint": "Red places ({n}) are worth a listen: click one to hear it once",
+        "rv_pc": "PC",
+        "rv_mic": "Mic",
+        "rv_nosound": "Could not read the sound to play it",
+        "rv_noplay": "Playback failed",
         "rv_list": "List",
         "listen_title": "Places worth listening to",
         "listen_none": "Nothing suspicious was found.",
@@ -242,7 +246,11 @@ UI = {
         "rv_title": "Прослушать результат",
         "rv_track": "Дорожка {n}",
         "rv_loading": "Загружаю звук...",
-        "rv_hint": "Красные места ({n}) стоит прослушать: наведи курсор, прозвучит один раз",
+        "rv_hint": "Красные места ({n}) стоит прослушать: нажми на место, оно прозвучит один раз",
+        "rv_pc": "ПК",
+        "rv_mic": "Микрофон",
+        "rv_nosound": "Не удалось прочитать звук для воспроизведения",
+        "rv_noplay": "Не удалось воспроизвести",
         "rv_list": "Список",
         "listen_title": "Что стоит прослушать",
         "listen_none": "Ничего подозрительного не найдено.",

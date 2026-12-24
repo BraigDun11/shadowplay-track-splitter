@@ -1,15 +1,17 @@
 # -*- coding: utf-8 -*-
 """The listening window: two waveforms (PC / mic), the doubtful places in red, play / in / out / zoom.
 
-Opened after a repair (developer mode).  Hover a red place to hear it once, then press Fix or Ignore.
-Keys: space = play/stop, I = in, O = out, + / - = zoom, 1 / 2 = switch a track on/off."""
+Opened after a repair (developer mode).  Click a red place to hear it once, then press fix or ignore.
+Keys: space = play/stop, I = in, O = out, + / - = zoom, 1 / 2 = switch a track on/off.
+Mouse: wheel = move along the tracks, Alt + wheel = zoom, Ctrl + wheel = move faster."""
+import io
 import json
 import os
+import tempfile
 import threading
 import time
 import tkinter as tk
 import wave
-import io
 
 import numpy as np
 
@@ -22,7 +24,12 @@ except Exception:         # pragma: no cover
 
 OV_RATE = 8000            # sample rate of the overview used to draw the waveforms
 CHUNK = 20.0              # seconds decoded at once while playing
-HOVER_MS = 250            # how long the cursor has to rest on a red place before it plays
+ALT_MASK = 0x20000 | 0x8  # Windows: Alt = 0x20000, X11: Mod1 = 0x8
+CTRL_MASK = 0x4
+
+
+def fmt(t):
+    return "%d:%04.1f" % (int(t) // 60, t - 60 * (int(t) // 60))
 
 
 class ReviewWindow:
@@ -31,7 +38,7 @@ class ReviewWindow:
         self.t, self.k = app.t, app.k
         self.ff = app.ffmpeg
         self.col = dict(bg="#131313", panel="#363636", green="#55D900", white="#FFFFFF", gray="#9A9A9A",
-                        red="#FF3B3B", blue="#4D8DFF")
+                        red="#FF3B3B", blue="#4D8DFF", hot_red="#7A3333", hot_blue="#2F4C85", side="#222222")
         self.events = events or []
         self.src = review.get("sources") or []
         self.zones = [dict(z, state="new", id=i) for i, z in enumerate(review.get("zones") or [])]
@@ -43,14 +50,17 @@ class ReviewWindow:
         self.v0, self.v1 = 0.0, 1.0
         self.total = 1.0
         self.playing = False
-        self.cur = None                            # zone just listened to (waits for Fix / Ignore)
-        self.hover = None                          # (track, zone)
-        self.hover_after = None
+        self.pl_loop = False
+        self.cur = None                            # zone just listened to (waits for fix / ignore)
+        self.hover = None                          # ("zone", track, zone) or ("band",)
         self.zone_play = None
         self.loading = True
         self.hits = []
         self.drag = False
-        self.verdicts = {}
+        self.list_open = False
+        self.list_off = 0
+        self.err = ""
+        self.tmp = []                              # temporary wav files of the playback
 
         k = self.k
         self.win = tk.Toplevel(app.root)
@@ -67,10 +77,13 @@ class ReviewWindow:
         self.cv.bind("<B1-Motion>", self.on_drag)
         self.cv.bind("<ButtonRelease-1>", self.on_up)
         self.cv.bind("<Motion>", self.on_motion)
+        self.cv.bind("<Leave>", lambda e: self.set_hover(None))
         self.cv.bind("<MouseWheel>", self.on_wheel)
-        self.cv.bind("<Button-4>", lambda e: self.pan(-0.1))
-        self.cv.bind("<Button-5>", lambda e: self.pan(0.1))
+        self.cv.bind("<Button-4>", lambda e: self.wheel(1, e))
+        self.cv.bind("<Button-5>", lambda e: self.wheel(-1, e))
         self.win.bind("<Key>", self.on_key)
+        for alt in ("<KeyPress-Alt_L>", "<KeyPress-Alt_R>", "<KeyRelease-Alt_L>", "<KeyRelease-Alt_R>"):
+            self.win.bind(alt, lambda e: "break")     # a lone Alt must not steal the focus
         self.win.protocol("WM_DELETE_WINDOW", self.close)
         threading.Thread(target=self.load, daemon=True).start()
         self.win.after(100, self.wait_load)
@@ -125,7 +138,7 @@ class ReviewWindow:
         c.delete("all")
         self.hits = []
         w, h, x0, x1, ph, rows = self.layout()
-        f_big, f_med, f_small = self.app.f_big, self.app.f_med, self.app.f_small
+        f_big, f_med = self.app.f_big, self.app.f_med
         c.create_text(int(24 * k), int(34 * k), text=self.rv.get("name", ""), fill=col["white"], font=f_big, anchor="w")
         if self.loading:
             c.create_text(w // 2, h // 2, text=t["rv_loading"], fill=col["gray"], font=f_med)
@@ -138,22 +151,26 @@ class ReviewWindow:
             sq = int(22 * k)
             cy = top + ph // 2
             on = self.active[i] and bool(self.src[i])
-            self.round(int(28 * k), cy - sq // 2, int(28 * k) + sq, cy + sq // 2, int(6 * k), col["green"] if on else col["panel"])
+            self.round(int(28 * k), cy - sq // 2, int(28 * k) + sq, cy + sq // 2, int(6 * k),
+                       col["green"] if on else col["panel"])
             self.hits.append((int(28 * k) - 6, cy - sq // 2 - 6, int(28 * k) + sq + 6, cy + sq // 2 + 6,
                               lambda i=i: self.toggle_track(i)))
-            self.draw_zones(x0, x1, [top, top], ph, only=i, fill=True)      # translucent red under the waveform
+            self.draw_hot(i, x0, x1, top, ph)                      # translucent colour under the waveform
             if self.src[i]:
                 self.draw_wave(i, x0, x1, top, ph, on)
-        self.draw_zones(x0, x1, rows, ph)
+        self.draw_zone_lines(x0, x1, rows, ph)
         self.draw_marks(x0, x1, rows, ph)
-        self.draw_head(x0, x1, rows, ph)
+        self.draw_head()
         self.draw_buttons(w, h)
+        if self.err:
+            c.create_text(w // 2, h - int(14 * k), text=self.err[:140], fill=col["red"], font=self.app.f_tiny)
+        if self.list_open:
+            self.draw_list(w, h)
 
     def round(self, x1, y1, x2, y2, r, fill):
-        c = self.cv
         pts = [x1 + r, y1, x2 - r, y1, x2, y1, x2, y1 + r, x2, y2 - r, x2, y2, x2 - r, y2, x1 + r, y2, x1, y2, x1, y2 - r,
                x1, y1 + r, x1, y1]
-        c.create_polygon(pts, smooth=True, fill=fill, outline="")
+        self.cv.create_polygon(pts, smooth=True, fill=fill, outline="")
 
     def draw_wave(self, i, x0, x1, top, ph, on):
         a = self.ov[i]
@@ -168,71 +185,81 @@ class ReviewWindow:
         edges = np.linspace(s0, s1, n + 1).astype(int)
         mid = top + ph / 2
         colr = self.col["green"] if on else self.col["white"]
-        seg = a[s0:s1].astype(np.float32)
+        seg = np.abs(a[s0:s1].astype(np.float32))
         if len(seg) == 0:
             return
         rel = edges - s0
-        peak = np.zeros(n, dtype=np.float32)
         idx = np.minimum(rel[:-1], len(seg) - 1)
         ends = np.maximum(rel[1:], idx + 1)
-        # peak of |x| in every bucket
-        ab = np.abs(seg)
-        # peak of every bucket (a few hundred buckets: a plain loop is fast enough)
-        for j in range(n):
-            blk = ab[idx[j]:ends[j]]
-            peak[j] = float(blk.max()) if len(blk) else 0.0
         scale = (ph * 0.46) / 12000.0
-        for j in range(n):
-            hh = min(ph * 0.46, max(1.0, peak[j] * scale))
+        for j in range(n):                       # peak of every bucket (a few hundred of them)
+            blk = seg[idx[j]:ends[j]]
+            pk = float(blk.max()) if len(blk) else 0.0
+            hh = min(ph * 0.46, max(1.0, pk * scale))
             self.cv.create_line(cols[j], mid - hh, cols[j], mid + hh, fill=colr, width=max(2, int(2 * k)))
 
-    def draw_zones(self, x0, x1, rows, ph, only=None, fill=False):
+    def draw_hot(self, i, x0, x1, top, ph):
+        """Hovered / just-heard red place and the hovered in-out field (under the waveform)."""
+        for z in self.zones:
+            if z["state"] in ("fix", "ignore") or not self.src[i]:
+                continue
+            hot = self.hover and self.hover[0] == "zone" and self.hover[1] == i and self.hover[2]["id"] == z["id"]
+            if hot or (self.zone_play is not None and self.zone_play["id"] == z["id"] and self.zone_track == i):
+                a, b = z["pc" if i == 0 else "mic"]
+                if b >= self.v0 and a <= self.v1:
+                    self.cv.create_rectangle(max(x0, self.tx(a)), top, min(x1, self.tx(b)), top + ph,
+                                             fill=self.col["hot_red"], outline="")
+        if self.hover and self.hover[0] == "band" and self.band():
+            xa, xb = self.band()
+            self.cv.create_rectangle(max(x0, xa), top, min(x1, xb), top + ph, fill=self.col["hot_blue"], outline="")
+
+    def band(self):
+        a, b = self.mark_in, self.mark_out
+        if a is None or b is None or b <= a:
+            return None
+        return self.tx(a), self.tx(b)
+
+    def draw_zone_lines(self, x0, x1, rows, ph):
         for z in self.zones:
             if z["state"] in ("fix", "ignore"):
                 continue
             for i in range(2):
-                if not self.src[i] or (only is not None and i != only):
+                if not self.src[i]:
                     continue
                 a, b = z["pc" if i == 0 else "mic"]
                 if b < self.v0 or a > self.v1:
                     continue
-                xa, xb = max(x0, self.tx(a)), min(x1, self.tx(b))
-                top = rows[i] if only is None else rows[0]
-                hot = self.hover and self.hover[0] == i and self.hover[1]["id"] == z["id"]
-                if fill:
-                    if hot or (self.cur and self.cur["id"] == z["id"]):
-                        self.cv.create_rectangle(xa, top, xb, top + ph, fill="#7A3333", outline="")
-                    continue
-                for xx in (xa, xb):
-                    self.cv.create_line(xx, top, xx, top + ph, fill=self.col["red"], width=max(1, int(self.k)))
+                for xx in (max(x0, self.tx(a)), min(x1, self.tx(b))):
+                    self.cv.create_line(xx, rows[i], xx, rows[i] + ph, fill=self.col["red"], width=max(1, int(self.k)))
 
     def draw_marks(self, x0, x1, rows, ph):
-        a, b = self.mark_in, self.mark_out
         y0, y1 = rows[0], rows[1] + ph
-        if a is not None and b is not None and b > a:
-            xa, xb = max(x0, self.tx(a)), min(x1, self.tx(b))
-            if xb > xa:
-                self.cv.create_rectangle(xa, y0, xb, y1, fill=self.col["blue"], outline="", stipple="gray12")
-        for v, name in ((a, "in"), (b, "out")):
+        for v, name in ((self.mark_in, "in"), (self.mark_out, "out")):
             if v is not None and self.v0 <= v <= self.v1:
                 x = self.tx(v)
                 self.cv.create_line(x, y0 - 6, x, y1 + 6, fill=self.col["blue"], width=2)
                 self.cv.create_text(x + 4, y0 - 12, text=name, fill=self.col["blue"], font=self.app.f_tiny, anchor="w")
 
-    def draw_head(self, x0, x1, rows, ph):
+    def draw_head(self):
         self.cv.delete("head")
         if not (self.v0 <= self.pos <= self.v1):
             return
+        _, _, x0, x1, ph, rows = self.layout()
+        k = self.k
         x = self.tx(self.pos)
-        y0, y1, k = rows[0] - int(14 * self.k), rows[1] + ph + int(14 * self.k), self.k
-        self.cv.create_line(x, y0, x, y1, fill=self.col["white"], width=max(2, int(3 * k)), tags="head")
+        y0, y1 = rows[0] - int(14 * k), rows[1] + ph + int(14 * k)
+        wcol = self.col["white"]
+        self.cv.create_line(x, y0, x, y1, fill=wcol, width=max(2, int(3 * k)), tags="head")
+        # the little triangles; an outline of the same colour so that no edge pixel is lost
         for yy, d in ((y0, 1), (y1, -1)):
-            self.cv.create_polygon(x - 7 * k, yy, x + 7 * k, yy, x, yy + d * 8 * k, fill=self.col["white"], tags="head")
+            self.cv.create_polygon(x - 7 * k, yy, x + 7 * k, yy, x, yy + d * 9 * k, fill=wcol, outline=wcol,
+                                   tags="head")
 
     def pill(self, x1, y1, x2, y2, label, fn, fill=None, color=None, font=None):
         self.round(x1, y1, x2, y2, int((y2 - y1) / 2), fill or self.col["panel"])
-        self.cv.create_text((x1 + x2) / 2, (y1 + y2) / 2, text=label, fill=color or self.col["white"],
-                            font=font or self.app.f_small)
+        if label:
+            self.cv.create_text((x1 + x2) / 2, (y1 + y2) / 2, text=label, fill=color or self.col["white"],
+                                font=font or self.app.f_small)
         self.hits.append((x1, y1, x2, y2, fn))
 
     def draw_buttons(self, w, h):
@@ -246,17 +273,21 @@ class ReviewWindow:
         x += bw + gap
         self.pill(x, cy - bh // 2, x + bw, cy + bh // 2, "out", self.set_out)
         x += bw + gap
-        self.pill(x, cy - bh // 2, x + play_w, cy + bh // 2, "■" if self.playing else "▶", self.toggle_play,
-                  fill=self.col["green"], color=self.col["bg"], font=self.app.f_big)
+        self.pill(x, cy - bh // 2, x + play_w, cy + bh // 2, "", self.toggle_play, fill=self.col["green"])
+        px, s = x + play_w / 2, 11 * k               # the icon is drawn, so that both look the same size
+        if self.playing:
+            self.cv.create_rectangle(px - s, cy - s, px + s, cy + s, fill=self.col["bg"], outline=self.col["bg"])
+        else:
+            self.cv.create_polygon(px - s * 0.8, cy - s * 1.1, px - s * 0.8, cy + s * 1.1, px + s * 1.1, cy,
+                                   fill=self.col["bg"], outline=self.col["bg"])
         x += play_w + gap
         self.pill(x, cy - bh // 2, x + bw, cy + bh // 2, "+", lambda: self.zoom(2.0), font=self.app.f_big)
         x += bw + gap
         self.pill(x, cy - bh // 2, x + bw, cy + bh // 2, "–", lambda: self.zoom(0.5), font=self.app.f_big)
-        # left: the verdict buttons for the place that was just listened to
-        if self.cur:
+        if self.cur:                                   # verdict buttons for the place that was just heard
             lx = int(28 * k)
             self.cv.create_text(lx, cy - int(34 * k), anchor="w", fill=self.col["gray"], font=self.app.f_tiny,
-                                text=self.cur["text"][:90])
+                                text=self.cur["text"][:80])
             self.pill(lx, cy - bh // 2, lx + int(80 * k), cy + bh // 2, "fix", lambda: self.verdict("fix"),
                       fill=self.col["green"], color=self.col["bg"])
             self.pill(lx + int(92 * k), cy - bh // 2, lx + int(190 * k), cy + bh // 2, "ignore",
@@ -264,10 +295,79 @@ class ReviewWindow:
         elif any(z["state"] == "new" for z in self.zones):
             self.cv.create_text(int(28 * k), cy, anchor="w", fill=self.col["gray"], font=self.app.f_tiny,
                                 text=self.t["rv_hint"].format(n=sum(1 for z in self.zones if z["state"] == "new")))
-        # right: the text list
+        self.pill(w - int(130 * k), cy - bh // 2, w - int(28 * k), cy + bh // 2, self.t["rv_list"], self.toggle_list)
+
+    # ------------------------------------------------------------ the list of places (a panel on the right)
+    def list_lines(self):
+        out = []
+        for z in self.zones:
+            st = {"fix": "fix", "ignore": "ignore"}.get(z["state"], "")
+            out.append((z, "%s %s  ·  %s %s" % (self.t["rv_pc"], fmt(z["pc"][0] + 0.5), self.t["rv_mic"],
+                                                 fmt(z["mic"][0] + 0.5)), z["text"], st))
+        return out
+
+    def draw_list(self, w, h):
+        k, col, c = self.k, self.col, self.cv
+        c.create_rectangle(0, 0, w, h, fill="#000000", outline="", stipple="gray50")     # darkens the player
+        pw = int(max(330 * k, w * 0.38))
+        px0, px1, py0, py1 = w - pw - int(16 * k), w - int(16 * k), int(16 * k), h - int(16 * k)
+        self.round(px0, py0, px1, py1, int(18 * k), col["side"])
+        self.panel = (px0, py0, px1, py1)
+        head, foot = int(56 * k), int(64 * k)
+        item_h = int(78 * k)
+        lines = self.list_lines()
+        total = len(lines) * item_h
+        view = py1 - py0 - head - foot
+        self.list_off = max(0, min(self.list_off, max(0, total - view)))
+        y = py0 + head - self.list_off
+        for z, head_t, text, st in lines:
+            if y >= py0 + head - 1 and y + item_h <= py1 - foot + 1:
+                c.create_text(px0 + int(18 * k), y + int(8 * k), anchor="nw", text=head_t,
+                              fill=col["white"], font=self.app.f_tiny)
+                c.create_text(px0 + int(18 * k), y + int(28 * k), anchor="nw", text=text[:150], width=pw - int(90 * k),
+                              fill=col["gray"], font=self.app.f_tiny)
+                if st:
+                    c.create_text(px1 - int(18 * k), y + int(8 * k), anchor="ne", text=st,
+                                  fill=col["green"] if st == "fix" else col["gray"], font=self.app.f_tiny)
+                c.create_line(px0 + int(18 * k), y + item_h - 4, px1 - int(18 * k), y + item_h - 4, fill=col["panel"])
+                self.hits.append((px0, max(y, py0 + head), px1, min(y + item_h, py1 - foot),
+                                  lambda z=z: self.jump(z)))
+            y += item_h
+        self.round(px0, py0, px1, py0 + head, int(18 * k), col["side"])                  # mask the clipped rows
+        c.create_rectangle(px0, py0 + int(20 * k), px1, py0 + head, fill=col["side"], outline="")
+        c.create_rectangle(px0, py1 - foot, px1, py1 - int(18 * k), fill=col["side"], outline="")
+        self.round(px0, py1 - foot - int(10 * k), px1, py1, int(18 * k), col["side"])
+        c.create_text(px0 + int(18 * k), py0 + int(28 * k), anchor="w", text=self.t["listen_title"], fill=col["white"],
+                      font=self.app.f_med)
+        if not lines:
+            c.create_text(px0 + int(18 * k), py0 + head + int(10 * k), anchor="nw", text=self.t["listen_none"],
+                          fill=col["gray"], font=self.app.f_tiny)
+        by0, by1 = py1 - foot + int(8 * k), py1 - int(14 * k)
+        self.pill(px0 + int(18 * k), by0, px0 + int(18 * k) + int(150 * k), by1, self.t["copy"], self.copy_list)
+        self.pill(px1 - int(18 * k) - int(120 * k), by0, px1 - int(18 * k), by1, self.t["close"], self.toggle_list,
+                  fill=col["green"], color=col["bg"])
+
+    def toggle_list(self):
+        self.list_open = not self.list_open
+        self.list_off = 0
+        self.redraw()
+
+    def copy_list(self):
+        body = "\n\n".join("%s\n%s" % (h_, t_) for _, h_, t_, _ in self.list_lines())
         if self.events:
-            self.pill(w - int(130 * k), cy - bh // 2, w - int(28 * k), cy + bh // 2, self.t["rv_list"],
-                      lambda: self.app.show_listen(self.events))
+            body += "\n\n" + "\n".join("%d:%04.1f   %s" % (int(s_) // 60, s_ - 60 * (int(s_) // 60), m_)
+                                       for s_, m_ in self.events)
+        self.app.root.clipboard_clear()
+        self.app.root.clipboard_append(body)
+
+    def jump(self, z):
+        """Show a place: move the playhead onto it and zoom there."""
+        self.list_open = False
+        self.pos = max(0.0, z["pc"][0] + 0.5)
+        span = min(self.total, 12.0)
+        self.v0 = min(max(0.0, self.pos - span / 2), max(0.0, self.total - span))
+        self.v1 = self.v0 + span
+        self.redraw()
 
     # ------------------------------------------------------------ mouse / keys
     def hit(self, x, y):
@@ -277,8 +377,6 @@ class ReviewWindow:
         return None
 
     def zone_at(self, x, y):
-        if self.loading:
-            return None
         _, _, x0, x1, ph, rows = self.layout()
         for i in range(2):
             if not self.src[i] or not (rows[i] <= y <= rows[i] + ph) or not (x0 <= x <= x1):
@@ -289,46 +387,95 @@ class ReviewWindow:
                     continue
                 a, b = z["pc" if i == 0 else "mic"]
                 if a <= tt <= b:
-                    return (i, z)
+                    return ("zone", i, z)
         return None
+
+    def over_band(self, x, y):
+        b = self.band()
+        _, _, x0, x1, ph, rows = self.layout()
+        return bool(b and b[0] <= x <= b[1] and x0 <= x <= x1 and rows[0] <= y <= rows[1] + ph)
+
+    def set_hover(self, hv):
+        old = self.hover
+        same = (hv is None and old is None) or (hv and old and hv[0] == old[0] and
+                                                (hv[0] == "band" or (hv[1] == old[1] and hv[2]["id"] == old[2]["id"])))
+        if not same:
+            self.hover = hv
+            self.redraw()
+
+    def on_motion(self, e):
+        if self.loading or self.list_open:
+            self.set_hover(None)
+            return
+        zh = self.zone_at(e.x, e.y)
+        self.set_hover(zh or (("band",) if self.over_band(e.x, e.y) else None))
 
     def on_down(self, e):
         self.cv.focus_set()
         fn = self.hit(e.x, e.y)
+        if self.list_open:
+            if fn:
+                fn()
+            elif not (self.panel[0] <= e.x <= self.panel[2] and self.panel[1] <= e.y <= self.panel[3]):
+                self.toggle_list()                    # a click on the darkened player closes the list
+            return
         if fn:
             fn()
             return
+        if self.loading:
+            return
         _, _, x0, x1, ph, rows = self.layout()
-        if x0 <= e.x <= x1 and rows[0] - 20 <= e.y <= rows[1] + ph + 20 and not self.loading:
-            self.drag = True
-            self.cancel_zone()
-            self.set_pos(self.xt(e.x))
+        in_area = x0 <= e.x <= x1 and rows[0] - 22 * self.k <= e.y <= rows[1] + ph + 22 * self.k
+        if not in_area:
+            return
+        near_head = abs(e.x - self.tx(self.pos)) <= 9 * self.k
+        if not near_head:
+            zh = self.zone_at(e.x, e.y)
+            if zh:                                     # click on a red place: hear it once
+                _, i, z = zh
+                a, b = z["pc" if i == 0 else "mic"]
+                self.play(a, min(b, self.total), tracks=[i], zone=z)
+                self.redraw()
+                return
+            if self.over_band(e.x, e.y):               # click on the in-out field: play it (continuously)
+                self.play(self.mark_in, self.mark_out)
+                self.pl_loop = True
+                self.redraw()
+                return
+        self.drag = True
+        if self.zone_play:
+            self.finish(natural=False)
+        self.set_pos(self.xt(e.x))
 
     def on_drag(self, e):
         if self.drag:
-            self.set_pos(self.xt(e.x), restart=False)
+            self.set_pos(self.xt(e.x))
 
     def on_up(self, e):
         if self.drag:
             self.drag = False
             if self.playing:
-                self.play(self.pos)
+                self.play(self.pos, self.mark_out if (self.mark_out and self.pos < self.mark_out) else None)
+                self.pl_loop = self.pl_loop_wanted()
 
-    def on_motion(self, e):
-        zh = self.zone_at(e.x, e.y)
-        old = self.hover
-        if (zh and old and zh[0] == old[0] and zh[1]["id"] == old[1]["id"]) or (not zh and not old):
-            return
-        self.hover = zh
-        if self.hover_after:
-            self.win.after_cancel(self.hover_after)
-            self.hover_after = None
-        if zh:
-            self.hover_after = self.win.after(HOVER_MS, lambda: self.play_zone(zh))
-        self.redraw()
+    def pl_loop_wanted(self):
+        return self.mark_in is not None and self.mark_out is not None and self.mark_in <= self.pos < self.mark_out
 
     def on_wheel(self, e):
-        self.pan(-0.1 if e.delta > 0 else 0.1)
+        self.wheel(1 if e.delta > 0 else -1, e)
+
+    def wheel(self, d, e):
+        if self.list_open:
+            self.list_off -= d * int(40 * self.k)
+            self.redraw()
+            return
+        st = getattr(e, "state", 0)
+        if st & ALT_MASK:                              # Alt + wheel: zoom around the cursor
+            self.zoom(2.0 if d > 0 else 0.5, anchor=self.xt(e.x))
+        elif st & CTRL_MASK:                           # Ctrl + wheel: move faster
+            self.pan(-0.25 * d)
+        else:
+            self.pan(-0.1 * d)
 
     def on_key(self, e):
         ch, ks = (e.char or "").lower(), e.keysym
@@ -345,8 +492,11 @@ class ReviewWindow:
         elif ch in ("1", "2"):
             self.toggle_track(int(ch) - 1)
         elif ks == "Escape":
-            self.mark_in = self.mark_out = None
-            self.redraw()
+            if self.list_open:
+                self.toggle_list()
+            else:
+                self.mark_in = self.mark_out = None
+                self.redraw()
         return "break"
 
     # ------------------------------------------------------------ actions
@@ -369,16 +519,17 @@ class ReviewWindow:
             self.mark_out = self.pos
         self.redraw()
 
-    def set_pos(self, t, restart=False):
-        self.pos = min(max(0.0, t), self.total)
-        self.draw_head(*self.layout()[2:4], self.layout()[5], self.layout()[4])
+    def set_pos(self, t):
+        lo, hi = self.v0, min(self.v1, self.total)
+        self.pos = min(max(lo, t), hi)                # the playhead stays inside the visible part
+        self.draw_head()
 
-    def zoom(self, f):
+    def zoom(self, f, anchor=None):
         if self.loading:
             return
-        span = (self.v1 - self.v0) / f
-        span = min(self.total, max(0.5, span))
-        anchor = self.pos if self.v0 <= self.pos <= self.v1 else (self.v0 + self.v1) / 2
+        span = min(self.total, max(0.5, (self.v1 - self.v0) / f))
+        if anchor is None:
+            anchor = self.pos if self.v0 <= self.pos <= self.v1 else (self.v0 + self.v1) / 2
         rel = (anchor - self.v0) / max(1e-6, self.v1 - self.v0)
         self.v0 = min(max(0.0, anchor - rel * span), max(0.0, self.total - span))
         self.v1 = self.v0 + span
@@ -395,7 +546,6 @@ class ReviewWindow:
         if not z:
             return
         z["state"] = what
-        self.verdicts[z["id"]] = what
         self.cur = None
         self.save()
         self.redraw()
@@ -405,7 +555,7 @@ class ReviewWindow:
         if not path:
             return
         out = [{"src_packet": z["src"], "kind": z["kind"], "pc": z["pc"], "mic": z["mic"],
-                "verdict": z["state"]} for z in self.zones if z["state"] != "new"]
+                "verdict": z["state"]} for z in self.zones if z["state"] in ("fix", "ignore")]
         try:
             with open(path, "w", encoding="utf-8") as f:
                 json.dump(out, f, ensure_ascii=False, indent=1)
@@ -434,8 +584,17 @@ class ReviewWindow:
             except Exception:
                 pass
 
+    def clean_tmp(self, keep=None):
+        for p in list(self.tmp):
+            if p != keep:
+                try:
+                    os.remove(p)
+                    self.tmp.remove(p)
+                except OSError:
+                    pass
+
     def play(self, start, end=None, tracks=None, zone=None):
-        """Play from `start` (to `end`, or to the end of the sound / the out mark)."""
+        """Play from `start` (to `end`, or to the end of the sound)."""
         self.stop_sound()
         tracks = tracks if tracks is not None else [i for i in (0, 1) if self.active[i] and self.src[i]]
         if not tracks:
@@ -446,9 +605,12 @@ class ReviewWindow:
         self.pl_end = end if end is not None else self.total
         self.pl_loop = False
         self.zone_play = zone
+        self.zone_track = tracks[0] if zone is not None else -1
         self.playing = True
         self.pos = start
+        self.err = ""
         self.chunk(start)
+        self.redraw()
 
     def chunk(self, start):
         end = min(self.pl_end, start + CHUNK)
@@ -457,19 +619,24 @@ class ReviewWindow:
             return
         pcm = self.mix(start, end - start, self.pl_tracks)
         if pcm is None or len(pcm) == 0:
-            self.finish()
+            self.err = self.t["rv_nosound"]
+            self.finish(natural=False)
             return
-        buf = io.BytesIO()
-        with wave.open(buf, "wb") as wv:
-            wv.setnchannels(2)
-            wv.setsampwidth(2)
-            wv.setframerate(48000)
-            wv.writeframes(pcm.tobytes())
         if winsound:
+            # winsound cannot play from memory asynchronously, so the piece goes through a small wav file
             try:
-                winsound.PlaySound(buf.getvalue(), winsound.SND_MEMORY | winsound.SND_ASYNC)
-            except Exception:
-                pass
+                fd, path = tempfile.mkstemp(suffix=".wav", prefix="spts_")
+                with os.fdopen(fd, "wb") as f:
+                    with wave.open(f, "wb") as wv:
+                        wv.setnchannels(2)
+                        wv.setsampwidth(2)
+                        wv.setframerate(48000)
+                        wv.writeframes(pcm.tobytes())
+                self.tmp.append(path)
+                winsound.PlaySound(path, winsound.SND_FILENAME | winsound.SND_ASYNC | winsound.SND_NODEFAULT)
+                self.clean_tmp(keep=path)
+            except Exception as ex:
+                self.err = "%s: %s" % (self.t["rv_noplay"], ex)
         self.c_start, self.c_end, self.c_t0 = start, start + len(pcm) / 48000.0, time.time()
 
     def finish(self, natural=True):
@@ -477,9 +644,8 @@ class ReviewWindow:
         self.playing = False
         self.zone_play = None
         self.stop_sound()
-        if was_zone and natural:
-            was_zone["state"] = "heard"
-            self.cur = was_zone
+        if was_zone is not None:
+            self.cur = was_zone if natural else self.cur
         self.redraw()
 
     def tick(self):
@@ -489,19 +655,20 @@ class ReviewWindow:
                 if self.pos >= self.c_end - 0.005:
                     if self.c_end < self.pl_end - 0.02:
                         self.chunk(self.c_end)
-                    elif self.pl_loop and self.mark_in is not None:
+                    elif self.pl_loop and self.mark_in is not None and self.mark_out is not None:
                         self.play(self.mark_in, self.mark_out)
                         self.pl_loop = True
                     else:
                         self.pos = min(self.pos, self.pl_end)
                         self.finish()
-                if self.playing and not self.zone_play and self.pos > self.v1 - 0.05 * (self.v1 - self.v0) and self.v1 < self.total:
+                if self.playing and not self.zone_play and self.v1 < self.total and \
+                        self.pos > self.v1 - 0.05 * (self.v1 - self.v0):
                     span = self.v1 - self.v0
                     self.v0 = min(self.pos - 0.1 * span, max(0.0, self.total - span))
                     self.v1 = self.v0 + span
                     self.redraw()
-                else:
-                    self.draw_head(*self.layout()[2:4], self.layout()[5], self.layout()[4])
+                elif self.playing:
+                    self.draw_head()
             self.win.after(40, self.tick)
         except tk.TclError:
             pass
@@ -513,30 +680,16 @@ class ReviewWindow:
             self.finish(natural=False)
             return
         both = self.mark_in is not None and self.mark_out is not None
-        start = self.mark_in if self.mark_in is not None else self.pos
+        start = self.pos
         if both and not (self.mark_in <= self.pos < self.mark_out):
             start = self.mark_in
-        elif both:
-            start = self.pos
-        self.play(start, self.mark_out)
+        self.play(start, self.mark_out if (both or (self.mark_out and self.pos < self.mark_out)) else None)
         self.pl_loop = both
-
-    def play_zone(self, zh):
-        self.hover_after = None
-        if self.hover is None or self.hover[0] != zh[0] or self.hover[1]["id"] != zh[1]["id"]:
-            return
-        i, z = zh
-        a, b = z["pc" if i == 0 else "mic"]
-        self.play(a, min(b, self.total), tracks=[i], zone=z)
-        self.redraw()
-
-    def cancel_zone(self):
-        if self.zone_play:
-            self.finish(natural=False)
 
     def close(self):
         self.playing = False
         self.stop_sound()
+        self.clean_tmp()
         self.save()
         try:
             self.win.destroy()
