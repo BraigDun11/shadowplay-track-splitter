@@ -33,7 +33,7 @@ except Exception:  # pragma: no cover
     DND_FILES = TkinterDnD = None
     HAVE_DND = False
 
-APP_VERSION = "1.4.33"
+APP_VERSION = "1.4.34"
 
 # Where the "support the author" button leads. Leave empty to hide the button until a page exists.
 DONATE_URL = ""
@@ -135,6 +135,8 @@ UI = {
         "rv_track": "Track {n}",
         "rv_loading": "Loading the sound...",
         "rv_hint": "Red places ({n}) are worth a listen: click one to hear it once",
+        "rv_end": "end of the track ({t})",
+        "rv_ended": "Track {n} has ended ({t}): it is shorter, so there is no sound in it after this point",
         "rv_mark": "mark",
         "rv_own": "own mark",
         "rv_owntext": "A place marked by hand (in - out)",
@@ -253,6 +255,8 @@ UI = {
         "rv_track": "Дорожка {n}",
         "rv_loading": "Загружаю звук...",
         "rv_hint": "Красные места ({n}) стоит прослушать: нажми на место, оно прозвучит один раз",
+        "rv_end": "дорожка закончилась ({t})",
+        "rv_ended": "Дорожка {n} закончилась ({t}): она короче, дальше в ней нет звука",
         "rv_mark": "метка",
         "rv_own": "своя метка",
         "rv_owntext": "Место, отмеченное вручную (in - out)",

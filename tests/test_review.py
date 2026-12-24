@@ -48,8 +48,19 @@ def main():
     while w.cur is None and time.time() - t0 < 10:
         root.update(); time.sleep(0.03)
     assert w.cur is not None and w.cur[0]["id"] == 0 and w.cur[1] == 0, "zone was not played"
+    assert w.sel and w.sel[0] == "zone"                           # stays highlighted
     w.verdict("fix")
     assert w.zones[0]["st"] == ["fix", "new"] and w.cur is None, w.zones[0]["st"]
+    class K: pass
+    def ctrl(ks):
+        ev = K(); ev.char, ev.keysym, ev.state = "", ks, review.CTRL_MASK; w.on_key(ev)
+    ctrl("z"); assert w.zones[0]["st"] == ["new", "new"], w.zones[0]["st"]       # undo
+    ctrl("y"); assert w.zones[0]["st"] == ["fix", "new"], w.zones[0]["st"]       # redo
+    # a place from the list: unchecked -> played and selected, checked -> shown in green
+    w.jump(w.zones[1], 0); assert w.sel and w.sel[2]["id"] == 1 and w.playing
+    w.finish(natural=False); w.verdict("ignore")
+    w.jump(w.zones[1], 0); assert w.flash and not w.playing
+    w.on_down(e); assert w.flash is None
     # keys: in / out / zoom / track toggle / play-stop
     def key(ch, ks=""):
         ev = E(); ev.char, ev.keysym = ch, ks or ch
@@ -72,7 +83,13 @@ def main():
     w.on_right(e3)                                               # right click on the field -> own (orange) place
     assert len(w.zones) == n0 + 1 and w.zones[-1]["st"] == ["none", "user"] and w.mark_in is None
     w.on_right(e3); assert len(w.zones) == n0                      # right click on it again takes it away
-    w.pos = 4.0; key("i"); w.pos = 6.0; key("o"); w.on_right(e3)
+    w.pos = 4.0; key("i"); w.pos = 6.0; key("o")
+    # the in / out lines can be dragged
+    w.mark_track = 1; e5 = E(); e5.x, e5.y, e5.state = int(w.tx(6.0)), rows[1] + 20, 0
+    assert w.near_mark(e5.x, e5.y) == "out"; w.on_down(e5); assert w.drag_mark == "out"
+    e5.x = int(w.tx(7.0)); w.on_drag(e5); w.on_up(e5); assert 6.8 < w.mark_out < 7.2, w.mark_out
+    ctrl("z"); assert abs(w.mark_out - 6.0) < 1e-6
+    w.on_right(e3)
     w.rv["report"] = os.path.join(d, "r.txt"); open(w.rv["report"], "w").write("x")
     w.make_report()
     import zipfile; zs = [f for f in os.listdir(d) if f.endswith(".zip")]; assert zs, os.listdir(d)

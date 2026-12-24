@@ -38,7 +38,7 @@ class ReviewWindow:
         self.t, self.k = app.t, app.k
         self.ff = app.ffmpeg
         self.col = dict(bg="#131313", panel="#363636", green="#55D900", white="#FFFFFF", gray="#9A9A9A",
-                        red="#FF3B3B", blue="#4D8DFF", hot_red="#7A3333", hot_blue="#2F4C85", side="#222222", orange="#FFA94D", hot_orange="#7A5A2A")
+                        red="#FF3B3B", blue="#4D8DFF", hot_red="#7A3333", hot_blue="#2F4C85", side="#222222", orange="#FFA94D", hot_orange="#7A5A2A", hot_green="#2F6B22", dead="#262626")
         self.events = events or []
         self.src = review.get("sources") or []
         self.zones = [dict(z, st=["new", "new"], id=i) for i, z in enumerate(review.get("zones") or [])]
@@ -53,6 +53,11 @@ class ReviewWindow:
         self.mark_track = 0                         # the in-out field lives on one track
         self.last_track = 0
         self.dim = None
+        self.sel = None                            # the place that was clicked stays highlighted
+        self.flash = None                          # (zone, track) shown in green after a click in the list
+        self.undo, self.redo = [], []
+        self.drag_mark = None
+        self.end_noted = set()
         self.v0, self.v1 = 0.0, 1.0
         self.total = 1.0
         self.playing = False
@@ -162,6 +167,12 @@ class ReviewWindow:
                        col["green"] if on else col["panel"])
             self.hits.append((int(28 * k) - 6, cy - sq // 2 - 6, int(28 * k) + sq + 6, cy + sq // 2 + 6,
                               lambda i=i: self.toggle_track(i)))
+            if self.src[i] and self.dur[i] < self.v1:                  # a track shorter than the other one
+                xs = max(x0, self.tx(self.dur[i]))
+                if xs < x1:
+                    c.create_rectangle(xs, top, x1, top + ph, fill=col["dead"], outline="")
+                    c.create_text((xs + x1) / 2, top + ph / 2, text=t["rv_end"].format(t=fmt(self.dur[i])),
+                                  fill=col["gray"], font=self.app.f_tiny)
             self.draw_hot(i, x0, x1, top, ph)                      # translucent colour under the waveform
             if self.src[i]:
                 self.draw_wave(i, x0, x1, top, ph, on)
@@ -218,13 +229,20 @@ class ReviewWindow:
             if not self.shown(z, i):
                 continue
             hot = self.hover and self.hover[0] == "zone" and self.hover[1] == i and self.hover[2]["id"] == z["id"]
+            hot = hot or (self.sel and self.sel[0] == "zone" and self.sel[1] == i and self.sel[2]["id"] == z["id"])
             if hot or z["kind"] == "user" or (self.zone_play is not None and self.zone_play["id"] == z["id"] and self.zone_track == i):
                 a, b = z["pc" if i == 0 else "mic"]
                 if b >= self.v0 and a <= self.v1:
                     self.cv.create_rectangle(max(x0, self.tx(a)), top, min(x1, self.tx(b)), top + ph,
                                              fill=self.col["hot_orange"] if z["kind"] == "user" else self.col["hot_red"],
                                              outline="")
-        if self.hover and self.hover[0] == "band" and self.band() and i == self.mark_track:
+        if self.flash and self.flash[1] == i:
+            z = self.flash[0]
+            a, b = z["pc" if i == 0 else "mic"]
+            self.cv.create_rectangle(max(x0, self.tx(a)), top, min(x1, self.tx(b)), top + ph,
+                                     fill=self.col["hot_green"], outline="")
+        if ((self.hover and self.hover[0] == "band") or (self.sel and self.sel[0] == "band")) and self.band() \
+                and i == self.mark_track:
             xa, xb = self.band()
             self.cv.create_rectangle(max(x0, xa), top, min(x1, xb), top + ph, fill=self.col["hot_blue"], outline="")
 
@@ -450,13 +468,18 @@ class ReviewWindow:
         self.app.root.clipboard_append(body)
 
     def jump(self, z, i):
-        """Show a place: move the playhead onto it and zoom there."""
+        """From the list: go to the place.  A place still to be checked is played, a checked one is shown in green."""
         self.list_open = False
         self.pos = max(0.0, z["pc" if i == 0 else "mic"][0] + 0.5)
         span = min(self.total, 12.0)
         self.v0 = min(max(0.0, self.pos - span / 2), max(0.0, self.total - span))
         self.v1 = self.v0 + span
-        self.redraw()
+        if z["st"][i] in ("new", "user"):
+            self.select_zone(z, i)
+        else:
+            self.sel = self.cur = None
+            self.flash = (z, i)
+            self.redraw()
 
     # ------------------------------------------------------------ own marks and the report
     def add_user_zone(self):
@@ -464,6 +487,7 @@ class ReviewWindow:
         a, b = self.mark_in, self.mark_out
         if a is None or b is None or b <= a:
             return
+        self.push()
         t = self.mark_track
         st = ["user" if i == t else "none" for i in range(2)]
         self.zones.append({"kind": "user", "src": -1, "text": self.t["rv_owntext"], "pc": [a, b], "mic": [a, b],
@@ -481,6 +505,7 @@ class ReviewWindow:
             return
         zh = self.zone_at(e.x, e.y)
         if zh and zh[2]["kind"] == "user":              # a right click on an own mark takes it away
+            self.push()
             self.zones.remove(zh[2])
             self.hover = None
             self.save()
@@ -548,11 +573,13 @@ class ReviewWindow:
         if self.loading or self.list_open:
             self.set_hover(None)
             return
+        self.cv.config(cursor="sb_h_double_arrow" if self.near_mark(e.x, e.y) else "")
         zh = self.zone_at(e.x, e.y)
         self.set_hover(zh or (("band",) if self.over_band(e.x, e.y) else None))
 
     def on_down(self, e):
         self.cv.focus_set()
+        self.flash = None
         fn = self.hit(e.x, e.y)
         if self.list_open:
             if getattr(self, "sbar", None) and self.sbar[0] <= e.x <= self.sbar[2] and self.sbar[1] <= e.y <= self.sbar[3]:
@@ -563,7 +590,7 @@ class ReviewWindow:
             elif not (self.panel[0] <= e.x <= self.panel[2] and self.panel[1] <= e.y <= self.panel[3]):
                 self.toggle_list()                    # a click on the darkened player closes the list
             return
-        if fn:
+        if fn:                                         # buttons keep the selected place (fix / ignore need it)
             fn()
             return
         if self.loading:
@@ -572,33 +599,66 @@ class ReviewWindow:
         in_area = x0 <= e.x <= x1 and rows[0] - 22 * self.k <= e.y <= rows[1] + ph + 22 * self.k
         if not in_area:
             return
+        m = self.near_mark(e.x, e.y)
+        if m:                                          # grab the in / out line
+            self.push()
+            self.drag_mark = m
+            return
         near_head = abs(e.x - self.tx(self.pos)) <= 9 * self.k
         if not near_head:
             zh = self.zone_at(e.x, e.y)
-            if zh:                                     # click on a red place: hear it once
-                _, i, z = zh
-                a, b = z["pc" if i == 0 else "mic"]
-                self.play(a, min(b, self.total), tracks=[i], zone=z)
-                self.redraw()
+            if zh:                                     # click on a marked place: select it and hear it once
+                self.select_zone(zh[2], zh[1])
                 return
             if self.over_band(e.x, e.y):               # click on the in-out field: play it (continuously)
+                self.sel = ("band",)
+                self.cur = None
                 self.play(self.mark_in, self.mark_out, tracks=[self.mark_track])
                 self.pl_loop = True
                 self.redraw()
                 return
+        if self.sel or self.cur:                       # a click anywhere else lets go of the selection
+            self.sel = self.cur = None
+            self.redraw()
         self.drag = True
         if self.zone_play:
             self.finish(natural=False)
         self.set_pos(self.xt(e.x))
 
+    def select_zone(self, z, i):
+        """Select a place (it stays highlighted), play it once; fix / ignore now refer to it."""
+        a, b = z["pc" if i == 0 else "mic"]
+        self.sel = ("zone", i, z)
+        self.cur = (z, i)
+        self.play(a, min(b, self.total), tracks=[i], zone=z)
+        self.redraw()
+
+    def near_mark(self, x, y):
+        _, _, x0, x1, ph, rows = self.layout()
+        t = self.mark_track
+        if not (rows[t] - 12 * self.k <= y <= rows[t] + ph + 12 * self.k):
+            return None
+        for name, v in (("in", self.mark_in), ("out", self.mark_out)):
+            if v is not None and self.v0 <= v <= self.v1 and abs(x - self.tx(v)) <= 8 * self.k:
+                return name
+        return None
+
     def on_drag(self, e):
-        if self.drag_list:
+        if self.drag_mark:
+            v = min(max(self.xt(e.x), self.v0), min(self.v1, self.total))
+            if self.drag_mark == "in":
+                self.mark_in = min(v, (self.mark_out - 0.05) if self.mark_out is not None else v)
+            else:
+                self.mark_out = max(v, (self.mark_in + 0.05) if self.mark_in is not None else v)
+            self.redraw()
+        elif self.drag_list:
             self.sbar_set(e.y)
         elif self.drag:
             self.set_pos(self.xt(e.x))
 
     def on_up(self, e):
         self.drag_list = False
+        self.drag_mark = None
         if self.drag:
             self.drag = False
             if self.playing:
@@ -624,6 +684,14 @@ class ReviewWindow:
 
     def on_key(self, e):
         ch, ks = (e.char or "").lower(), e.keysym
+        self.flash = None
+        if getattr(e, "state", 0) & CTRL_MASK and not self.list_open:
+            if ks.lower() in ("z", "cyrillic_ya"):
+                self.do_undo()
+                return "break"
+            if ks.lower() in ("y", "cyrillic_en"):
+                self.do_redo()
+                return "break"
         if self.list_open and ks != "Escape":
             return "break"
         if ks == "space":
@@ -642,14 +710,51 @@ class ReviewWindow:
             if self.list_open:
                 self.toggle_list()
             elif self.mark_in is not None or self.mark_out is not None:
+                self.push()
                 self.mark_in = self.mark_out = None
                 self.redraw()
             elif self.hover and self.hover[0] == "zone" and self.hover[2]["kind"] == "user":
+                self.push()
                 self.zones.remove(self.hover[2])
                 self.hover = None
                 self.save()
                 self.redraw()
         return "break"
+
+    # ------------------------------------------------------------ undo / redo
+    def snap(self):
+        return ([(z["id"], list(z["st"])) for z in self.zones],
+                [dict(z, st=list(z["st"]), only=list(z.get("only") or [])) for z in self.zones if z["kind"] == "user"],
+                (self.mark_in, self.mark_out, self.mark_track))
+
+    def push(self):
+        self.undo.append(self.snap())
+        del self.undo[:-200]
+        self.redo.clear()
+
+    def restore(self, s):
+        sts, users, marks = s
+        base = [z for z in self.zones if z["kind"] != "user"]
+        byid = dict(sts)
+        for z in base:
+            if z["id"] in byid:
+                z["st"] = list(byid[z["id"]])
+        self.zones = sorted(base + [dict(u, st=list(u["st"])) for u in users if u["id"] in byid],
+                            key=lambda z: z["id"])
+        self.mark_in, self.mark_out, self.mark_track = marks
+        self.cur = self.sel = self.flash = None
+        self.save()
+        self.redraw()
+
+    def do_undo(self):
+        if self.undo:
+            self.redo.append(self.snap())
+            self.restore(self.undo.pop())
+
+    def do_redo(self):
+        if self.redo:
+            self.undo.append(self.snap())
+            self.restore(self.redo.pop())
 
     # ------------------------------------------------------------ actions
     def toggle_track(self, i):
@@ -669,6 +774,7 @@ class ReviewWindow:
         t = self.mark_target()
         if t != self.mark_track:
             self.mark_out = None
+        self.push()
         self.mark_track = self.last_track = t
         self.mark_in = self.pos
         if self.mark_out is not None and self.mark_out <= self.mark_in:
@@ -679,8 +785,9 @@ class ReviewWindow:
         t = self.mark_target()
         if t != self.mark_track:
             self.mark_in = None
-        self.mark_track = self.last_track = t
         if self.pos > (self.mark_in or 0.0):
+            self.push()
+            self.mark_track = self.last_track = t
             self.mark_out = self.pos
         self.redraw()
 
@@ -693,8 +800,12 @@ class ReviewWindow:
         if self.loading:
             return
         span = min(self.total, max(0.5, (self.v1 - self.v0) / f))
-        if anchor is None:
-            anchor = self.pos if self.v0 <= self.pos <= self.v1 else (self.v0 + self.v1) / 2
+        if anchor is None:                               # zoom where the white playhead stands
+            anchor = self.pos
+            if not (self.v0 <= anchor <= self.v1):
+                half = (self.v1 - self.v0) / 2
+                self.v0 = min(max(0.0, anchor - half), max(0.0, self.total - 2 * half))
+                self.v1 = self.v0 + 2 * half
         rel = (anchor - self.v0) / max(1e-6, self.v1 - self.v0)
         self.v0 = min(max(0.0, anchor - rel * span), max(0.0, self.total - span))
         self.v1 = self.v0 + span
@@ -709,9 +820,10 @@ class ReviewWindow:
     def verdict(self, what):
         if not self.cur:
             return
+        self.push()
         z, i = self.cur
         z["st"][i] = what                          # only the track that was listened to
-        self.cur = None
+        self.cur = self.sel = None
         self.save()
         self.redraw()
 
@@ -771,6 +883,7 @@ class ReviewWindow:
             self.redraw()
             return
         self.pl_tracks = tracks
+        self.end_noted = set()
         self.pl_end = end if end is not None else max(self.dur[i] for i in tracks)
         self.pl_loop = False
         self.zone_play = zone
@@ -816,14 +929,17 @@ class ReviewWindow:
         self.playing = False
         self.zone_play = None
         self.stop_sound()
-        if was_zone is not None and natural:
-            self.cur = (was_zone, self.zone_track)
         self.redraw()
 
     def tick(self):
         try:
             if self.playing and not self.drag:
                 self.pos = self.c_start + (time.time() - self.c_t0)
+                for i in self.pl_tracks:                 # a shorter track ends while the other one goes on
+                    if i not in self.end_noted and self.pos >= self.dur[i] - 0.01:
+                        self.end_noted.add(i)
+                        self.err = self.t["rv_ended"].format(n=i + 1, t=fmt(self.dur[i]))
+                        self.redraw()
                 if self.pos >= self.c_end - 0.005:
                     if self.c_end < self.pl_end - 0.02:
                         self.chunk(self.c_end)
