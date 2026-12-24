@@ -33,7 +33,7 @@ except Exception:  # pragma: no cover
     DND_FILES = TkinterDnD = None
     HAVE_DND = False
 
-APP_VERSION = "1.4.31"
+APP_VERSION = "1.4.32"
 
 # Where the "support the author" button leads. Leave empty to hide the button until a page exists.
 DONATE_URL = ""
@@ -135,6 +135,12 @@ UI = {
         "rv_track": "Track {n}",
         "rv_loading": "Loading the sound...",
         "rv_hint": "Red places ({n}) are worth a listen: click one to hear it once",
+        "rv_mark": "mark",
+        "rv_own": "own mark",
+        "rv_owntext": "A place marked by hand (in - out)",
+        "rv_report": "Report",
+        "rv_reported": "Report saved as one file: {p}",
+        "rv_noreport": "Could not make the report",
         "rv_pc": "PC",
         "rv_mic": "Mic",
         "rv_nosound": "Could not read the sound to play it",
@@ -247,6 +253,12 @@ UI = {
         "rv_track": "Дорожка {n}",
         "rv_loading": "Загружаю звук...",
         "rv_hint": "Красные места ({n}) стоит прослушать: нажми на место, оно прозвучит один раз",
+        "rv_mark": "метка",
+        "rv_own": "своя метка",
+        "rv_owntext": "Место, отмеченное вручную (in - out)",
+        "rv_report": "Репорт",
+        "rv_reported": "Репорт одним файлом: {p}",
+        "rv_noreport": "Не удалось собрать репорт",
         "rv_pc": "ПК",
         "rv_mic": "Микрофон",
         "rv_nosound": "Не удалось прочитать звук для воспроизведения",
@@ -1232,7 +1244,7 @@ class App:
 
     def save_report(self, video):
         try:
-            core.save_report(video, self.lines, APP_VERSION)
+            self.report_path = core.save_report(video, self.lines, APP_VERSION)
         except Exception:
             pass
 
@@ -1318,6 +1330,7 @@ class App:
                     if self.cfg.get("dev") and getattr(self, "listen_events", None) is not None and self.mode == 0:
                         rv = getattr(self, "review_data", None)
                         if self.cfg.get("review", True) and rv and rv.get("sources"):
+                            rv["report"] = getattr(self, "report_path", None)
                             self.root.after(200, lambda r_=rv, ev=self.listen_events: review.ReviewWindow(self, r_, ev))
                         else:
                             self.root.after(200, lambda ev=self.listen_events: self.show_listen(ev))

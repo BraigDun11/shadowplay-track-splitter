@@ -865,7 +865,9 @@ def review_zones(runs, lab, n, low_edges, odd_items, texts, swap=False, scale=(1
     cand.sort()
     zones, last = [], -10 ** 9
     for p, kind, text in cand:
-        if p - last < 48:                 # the same place: one zone is enough
+        if zones and p - last < 48:       # the same place: one zone, all the reasons in it
+            if text not in zones[-1]["text"]:
+                zones[-1]["text"] += " | " + text
             continue
         last = p
         p = min(max(p, 0), n - 1)
@@ -1095,6 +1097,7 @@ def process(video, ffmpeg=None, stream=0, swap=False, match_video=False, video_s
         rd_, bn_ = reports_dir(), os.path.basename(base)
         fsuf = unique_suffix(["{d}/{b}_features{n}.npz"], d=rd_, b=bn_)      # never overwrite an earlier run
         feat = os.path.join(rd_, "%s_features%s.npz" % (bn_, fsuf))
+        rfiles = []
         if save_features:   # small diagnostic file; lets the schedule be analysed without the video
             np.savez_compressed(feat, s=s.astype(np.float16), m=m.astype(np.float16),
                                 L=np.array([ln for _, ln in frames], dtype=np.uint16),
@@ -1154,11 +1157,13 @@ def process(video, ffmpeg=None, stream=0, swap=False, match_video=False, video_s
                                 H=np.array([list(bytes(data[o + 7:o + 11]).ljust(4, b"\0")) for o, _ in frames], dtype=np.uint8),
                                 labels=lab.astype(np.uint8), edge_pos=epos, edge_conf=econf.astype(np.float16),
                                 edge_info=einfo, meta=np.array(json.dumps(meta)))
+            rfiles.append(feat)
             try:                # a picture of the cut: open it in any browser
                 import graph as _graph
                 gpath = os.path.join(rd_, "%s_graph%s.html" % (bn_, fsuf))
                 _graph.make_html(gpath, s, m, lab, epos, econf, os.path.basename(base) + "  (" + str(app_version) + ")")
                 say("graph", path=gpath)
+                rfiles.append(gpath)
             except Exception:
                 pass
         stereo, mono = build_tracks(data, frames, runs, n)
@@ -1199,7 +1204,7 @@ def process(video, ffmpeg=None, stream=0, swap=False, match_video=False, video_s
             ok = True
             zones = review_zones(runs, lab, n, low_edges[:150], odd_items, rtexts, swap=swap)
             rv = {"name": os.path.basename(base), "sources": [(ma, 0) if ma else None, (mb, 0) if mb else None],
-                  "zones": zones, "verdict": review_base}
+                  "zones": zones, "verdict": review_base, "files": rfiles}
             lis = sorted([(p_ * FRAME / sr / 2, M["ev_low"]) for p_ in low_edges[:40]] +
                          [(b_ * FRAME / sr / 2, tx_) for b_, tx_ in odd_items])
             return {"video": None, "pc": ma, "mic": mb, "listen": lis, "review": rv,
@@ -1300,7 +1305,7 @@ def process(video, ffmpeg=None, stream=0, swap=False, match_video=False, video_s
         scl = (vdur / dur_a if (fit_audio and vdur and not match_video and dur_a) else 1.0,
                vdur / dur_b if (fit_audio and vdur and not match_video and dur_b) else 1.0)
         zones = review_zones(runs, lab, n, low_edges[:150], odd_items, rtexts, swap=swap, scale=scl)
-        rv = {"name": os.path.basename(base), "sources": [(out, 0), (out, 1)], "zones": zones, "verdict": review_base}
+        rv = {"name": os.path.basename(base), "sources": [(out, 0), (out, 1)], "zones": zones, "verdict": review_base, "files": rfiles}
         outputs = {"video": out, "pc": ma, "mic": mb, "listen": listen, "review": rv, "audio_min": max(dur_a, dur_b) / 60,
                    "video_min": (vdur / 60) if vdur else None}
         ok = True
