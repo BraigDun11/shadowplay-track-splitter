@@ -291,6 +291,25 @@ MONO_PC_S = 0.36
 MIC_S = 0.41
 
 
+def estimate_period(s):
+    """Find the schedule period and the length of the mono (microphone) chunk.
+    The microphone track has L == R exactly, so s == 0 on its chunks."""
+    mono = s < 0.5
+    d = np.diff(np.r_[0, mono.astype(np.int8), 0])
+    st = np.where(d == 1)[0]
+    en = np.where(d == -1)[0]
+    ln = en - st
+    cand = ln[(ln >= 35) & (ln <= 60)]
+    if len(cand) < 20:
+        return None
+    lm = collections.Counter(cand.tolist()).most_common(1)[0][0]
+    sp = np.diff(st[ln == lm])
+    sp = sp[(sp > 60) & (sp < 140)]
+    if len(sp) < 20:
+        return None
+    return collections.Counter(sp.tolist()).most_common(1)[0][0], lm
+
+
 def _period_from(mono, need):
     """Robust period estimate from recurring microphone-like runs."""
     d = np.diff(np.r_[0, np.asarray(mono, dtype=np.int8), 0])
