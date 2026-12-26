@@ -30,14 +30,16 @@ def main():
     H = np.stack([np.zeros(n), np.zeros(n), np.zeros(n),
                   np.clip(payload, 0, 255)], axis=1).astype(np.uint8)
 
-    result = core.detect_schedule(s, m, H)
-    assert result is not None, "fallback did not find a schedule"
-    P, Lm, mono_pc, h3, used_payload = result
-    assert used_payload is True, result
+    assert core.find_schedule(s, m) is None
+    result = core.find_schedule(s, m, H)
+    assert result is not None, "payload fallback did not find a schedule"
+    P, Lm, mono_pc = result
     assert abs(P - period) <= 2, result
     assert 40 <= Lm <= 52, result
-    assert mono_pc is True and h3 is not None, result
+    assert mono_pc is True, result
 
+    h3 = core.h3_vote(H)
+    assert h3 is not None
     labels, _ = core.lattice_labels(s, m, P, Lm, mono_pc=mono_pc, h3=h3)
     accuracy = float(np.mean(labels == truth))
     print("schedule:", P, Lm, "packet agreement:", round(accuracy, 3))
