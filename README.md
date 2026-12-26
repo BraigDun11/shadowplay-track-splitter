@@ -21,15 +21,14 @@ The same problem is reported in untrunc issues
 ## What this tool does
 
 It finds the strict ~1-second schedule of the interleaved chunks and **rebuilds the two tracks from the
-original AAC packets - no re-encoding, no quality loss, no AI**. Each track is just its own chunks one after
-another; nothing is inserted or shifted. The result is the video with two audio tracks plus both tracks as separate `.m4a` files.
+original AAC packets - no re-encoding, no quality loss, no AI**. Where the repair lost audio, it inserts silence
+so the tracks stay in sync. The result is the video with two audio tracks plus both tracks as separate `.m4a` files.
 
 ## Use (Windows)
 
 1. Download `ShadowPlayTrackSplitter.exe` from [Releases](../../releases).
 2. You need [ffmpeg](https://www.gyan.dev/ffmpeg/builds/) (essentials build). Put `ffmpeg.exe` next to the
-   program, or add it to PATH, or pick it in the settings. If ffmpeg is not found, the program downloads it by itself
-   into `Documents\ShadowPlay Track Splitter\ffmpeg`.
+   program, or add it to PATH, or pick it in the window.
 3. Run the program, choose the repaired video, press **Split tracks**.
 4. You get, next to the video: `*_fixed.mp4` (two audio tracks), `*_track1_PC.m4a`, `*_track2_MIC.m4a`
    and `*_report.txt`.
@@ -40,11 +39,6 @@ Options:
 - **Stretch video to match audio length** - repair tools sometimes give the picture wrong timestamps, so the
   video is shorter than the sound and the lag grows towards the end. This option rescales video timestamps
   (no re-encoding). Use it when the log says the audio is much longer than the video.
-
-### Settings (gear in the corner)
-- Folder for the results (default `Documents\ShadowPlay Track Splitter\Fixed`); the program checks free disk space before starting and warns you if it is not enough.
-- Shows whether ffmpeg is installed and lets you point to `ffmpeg.exe`.
-- The mode is chosen by you (no automatic guessing).
 
 ### How to tell that you have this problem
 
@@ -82,7 +76,7 @@ or `python cli.py video.mp4 --extract --keep 1` (extract mode).
 The microphone track has identical left and right channels, the PC track does not. That gives a reliable
 fingerprint of each packet. The chunks follow a fixed schedule (in our recordings 47 + 47 packets of 1024
 samples), so the tool fits a periodic schedule to the fingerprints (rare phase shifts allowed) instead of
-guessing every border separately. The strict schedule gives the rhythm, the real signal gives the exact edge of every chunk.
+guessing every border separately. A lost chunk shows up as a break in the schedule and is filled with silence.
 
 ## Status and limits - please read
 
@@ -98,7 +92,7 @@ guessing every border separately. The strict schedule gives the rhythm, the real
 
 `build_exe.bat` (needs Python), or let GitHub Actions do it (`.github/workflows/build.yml`).
 
-License: MIT. Author: kevin. Developed together with kloudi (Claude, Anthropic's AI assistant).
+License: MIT. Author: [BraigDun11](https://github.com/BraigDun11). Developed together with Claude (Anthropic's AI assistant).
 
 ---
 
@@ -122,14 +116,13 @@ License: MIT. Author: kevin. Developed together with kloudi (Claude, Anthropic's
 ПК, ~1 секунда микрофон, а вторая дорожка пустая.
 
 **Что делает программа.** Находит строгое расписание кусков по ~1 секунде и **пересобирает две дорожки из
-исходных AAC-пакетов: без перекодирования, без потери качества, без нейросетей**. Каждая дорожка — просто её
-собственные куски подряд: ничего не вставляется и не сдвигается.
+исходных AAC-пакетов: без перекодирования, без потери качества, без нейросетей**. Там, где при восстановлении
+пропал звук, вставляет тишину, чтобы дорожки не разъехались.
 
 **Как пользоваться (Windows).**
 1. Скачайте `ShadowPlayTrackSplitter.exe` в разделе [Releases](../../releases).
 2. Нужен [ffmpeg](https://www.gyan.dev/ffmpeg/builds/) (сборка essentials): положите `ffmpeg.exe` рядом с
-   программой, добавьте в PATH или выберите в настройках. Если ffmpeg не найден, программа скачает его сама в
-   `Документы\ShadowPlay Track Splitter\ffmpeg`.
+   программой, добавьте в PATH или выберите кнопкой в окне.
 3. Запустите, выберите восстановленное видео, нажмите **«Разделить дорожки»**.
 4. Рядом с видео появятся `*_fixed.mp4` (две дорожки), `*_track1_PC.m4a`, `*_track2_MIC.m4a`, `*_report.txt`.
 
@@ -143,7 +136,7 @@ License: MIT. Author: kevin. Developed together with kloudi (Claude, Anthropic's
 Если ПК и микрофон оказались наоборот, включите **«Поменять дорожки местами»**. Если звук всё сильнее
 отстаёт от картинки к концу, включите **«Растянуть видео под длину звука»**.
 
-**Автор:** kevin, разработано совместно с kloudi (Claude, ИИ-ассистент Anthropic).
+**Автор:** BraigDun11, разработано вместе с Claude (ИИ-ассистент Anthropic).
 
 **Статус.** Проверено на одной реальной записи и на синтетических тестах. На других записях расписание может
 быть иным: если что-то не так, создайте issue и приложите `*_report.txt` (и `*_features.npz`, если запускали
