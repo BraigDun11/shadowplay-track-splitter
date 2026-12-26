@@ -244,6 +244,16 @@ def parse_adts(data):
     return frames
 
 
+def packet_payload_features(data, frames, count):
+    """Read the first four AAC payload bytes from each ADTS packet."""
+    out = []
+    for offset, _length in frames[:count]:
+        # ADTS protection_absent=1 means a 7-byte header; otherwise CRC adds 2 bytes.
+        header_len = 7 if (data[offset + 1] & 1) else 9
+        out.append(list(bytes(data[offset + header_len:offset + header_len + 4]).ljust(4, b"\\0")))
+    return np.asarray(out, dtype=np.uint8)
+
+
 # --------------------------------------------------------------- features
 def frame_features(stream, channels, total_frames=None, progress=None):
     """Per AAC packet: loudness (m) and L-R difference (s)."""
@@ -381,7 +391,6 @@ def detect_schedule(s, m, H=None):
 
 
 def lattice_labels(s, m, P, Lm, switch_cost=150.0, progress=None, mono_pc=False, h3=None):
-def lattice_labels(s, m, P, Lm, switch_cost=150.0, progress=None):
     """Label of every packet: 1 = stereo (PC), 0 = mono (mic).
     Chunks follow a strict schedule of period P; rare phase shifts are allowed
     but expensive, so random noise does not trigger them."""
