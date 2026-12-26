@@ -17,7 +17,8 @@ n = len(truth)
 s = np.where(truth == 1, rng.uniform(20, 200, n), rng.choice([0.28, 0.45], n))
 s[rng.random(n) < 0.01] = 1.7                       # noise blips in the mic chunks
 m = np.where(truth == 1, rng.uniform(300, 900, n), rng.uniform(10, 500, n))
-lab, _ = core.segment_labels(s, m, 94, 46)
+coarse = core.lattice_labels(s, m, 94, 46)
+lab, _ = core.segment_labels(s, m, 94, 46, prior=coarse)
 wrong = int((lab != truth).sum())
 print("wrong packets: %d (%.2f%%)" % (wrong, 100 * wrong / n))
 assert wrong / n < 0.01, wrong

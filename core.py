@@ -44,6 +44,7 @@ MSG = {
                     "separate tracks, use the 'Extract tracks' mode instead. Otherwise the recording may be too short "
                     "or structured differently. A diagnostic file was saved: {path}",
         "sched": "    schedule: period {p} packets (mono chunk {lm}, stereo chunk {ls})",
+        "payload_sched": "    schedule fallback: recurring AAC payload pattern",
         "s4": "4/5 Splitting. Schedule shifts found: {n}",
         "shift_at": "      around {t} (time in the finished video)",
         "agree": "    agreement with signal: stereo {a:.1f}%, mono {b:.1f}%",
@@ -101,6 +102,7 @@ MSG = {
                     "раздельные, используйте режим «Достать дорожки». Иначе запись может быть слишком короткой "
                     "или устроена иначе. Диагностический файл сохранён: {path}",
         "sched": "    расписание: период {p} пакетов (моно-кусок {lm}, стерео-кусок {ls})",
+        "payload_sched": "    запасной поиск расписания: повторяющийся рисунок данных AAC",
         "s4": "4/5 Разделяю. Сдвигов расписания найдено: {n}",
         "shift_at": "      около {t} (время в готовом видео)",
         "agree": "    согласие с признаками: стерео {a:.1f}%, моно {b:.1f}%",
@@ -393,7 +395,7 @@ def download_ffmpeg(progress=None, urls=None, cancelled=None):
     raise OSError(str(last))
 
 
-ALGO = "payload-byte vote + segment-dp + levels (sparse stereo) + edge confidence + silence snap"
+ALGO = "anchored segment-dp + weak-evidence lattice prior + AAC payload schedule fallback + edge confidence"
 FFMPEG_LATEST_URL = "https://www.gyan.dev/ffmpeg/builds/release-version"
 FFMPEG_GITHUB_API = "https://api.github.com/repos/GyanD/codexffmpeg/releases/latest"   # same builds, fast CDN
 
@@ -614,18 +616,73 @@ PRIOR_W = 0.15          # weight of the coarse labelling when the signal is weak
 STEREO_RICH = 0.30      # share of stereo packets (of all) from which the PC sound counts as 'mostly stereo'
 
 
-def find_schedule(s, m):
-    """(period, mic chunk length, mono_pc) of the interleaving, or None if the sound is not interleaved.
-    The microphone chunks are dual-mono; digital silence of the PC looks mono as well and is ignored."""
+def _payload_schedule(H):
+    """Last-resort schedule estimate from a repeating AAC payload-byte fingerprint.
+
+    This is intentionally used only when decoded-signal detectors cannot find a
+    schedule. The fourth payload byte is noisy, so we smooth it, keep long runs,
+    and require a stable repeating period plus clear separation between phases.
+    """
+    if H is None:
+        return None
+    H = np.asarray(H)
+    if H.ndim != 2 or H.shape[1] < 4 or len(H) < 70 * 8:
+        return None
+
+    v = (H[:, 3].astype(float) > H3_CUT).astype(float) * 2.0 - 1.0
+    sm = np.convolve(v, np.ones(H3_SMOOTH) / H3_SMOOTH, mode="same")
+    mono = sm < 0.0
+    d = np.diff(np.r_[0, mono.astype(np.int8), 0])
+    starts = np.where(d == 1)[0]
+    ends = np.where(d == -1)[0]
+    lengths = ends - starts
+    good = (lengths >= 35) & (lengths <= 60)
+    starts, lengths = starts[good], lengths[good]
+    if len(starts) < 12:
+        return None
+
+    gaps = np.diff(starts)
+    gaps = gaps[(gaps >= 70) & (gaps <= 140)]
+    if len(gaps) < 10:
+        return None
+    P = int(round(float(np.median(gaps))))
+    Lm = int(round(float(np.median(lengths))))
+    if not (70 <= P <= 140 and 35 <= Lm <= 60 and Lm < P):
+        return None
+    tolerance = max(8, int(round(P * 0.10)))
+    if float(np.mean(np.abs(gaps - P) <= tolerance)) < 0.70:
+        return None
+
+    # The fitted alternating phase must separate the two byte populations.
+    idx = np.arange(len(sm))
+    best_sep = -np.inf
+    for phase in range(P):
+        mic = ((idx - phase) % P) < Lm
+        if mic.any() and (~mic).any():
+            sep = float(np.mean(sm[~mic]) - np.mean(sm[mic]))
+            best_sep = max(best_sep, sep)
+    if best_sep < 0.15:
+        return None
+    return P, Lm, True
+
+
+def find_schedule(s, m, H=None):
+    """(period, mic chunk length, mono_pc) of the interleaving, or None if not found.
+
+    Decoded stereo/level cues are preferred. If those are ambiguous, a repeated AAC
+    payload-byte pattern may provide a guarded fallback.
+    """
     stereo = float(np.mean(s > 1.0)) >= MONO_PC
     if stereo:
         r = _period_from(s < 0.5, 20) or _period_from((s < 0.5) & (m >= 1), 12)
         if r:
             return r[0], r[1], float(np.mean(s > 1.0)) < SPARSE_STEREO
-    q = ((s >= 0.40) & (s < 0.5)).astype(np.int8)                  # microphone-like packet
-    sm = (np.convolve(q, np.ones(5), "same") >= 3).astype(np.int8)  # remove isolated outliers
+    q = ((s >= 0.40) & (s < 0.5)).astype(np.int8)
+    sm = (np.convolve(q, np.ones(5), "same") >= 3).astype(np.int8)
     r = _period_from(sm, 20)
-    return (r[0], r[1], True) if r else None
+    if r:
+        return r[0], r[1], True
+    return _payload_schedule(H)
 
 
 # NOTE on the name `mono_pc`: it is True whenever the PC sound has too few stereo packets to tell PC from the
@@ -727,9 +784,11 @@ def segment_labels(s, m, P, Lm, mono_pc=False, prior=None, lmin=8, progress=None
     nom = {1: P - Lm, 0: Lm}
     lam, jump = (1.0, 20.0) if mono_pc else (0.5, 10.0)
     e, stereo_rich = _evidence(s, m, mono_pc, h3)
-    if prior is not None and not stereo_rich:
-        # little stereo sound to go by: stay close to the coarse labelling, only its borders may move
-        e = e + PRIOR_W * (2.0 * prior - 1.0)
+    if prior is not None:
+        # Keep the global alternating schedule as a weak anchor wherever the decoded
+        # signal is inconclusive. Clear packet evidence can still override it.
+        weak = np.abs(e) < 0.5
+        e[weak] += PRIOR_W * (2.0 * prior[weak] - 1.0)
     cs = np.r_[0.0, np.cumsum(e)]
     lmax = 3 * max(nom.values()) + 10
     Ls = np.arange(lmin, lmax + 1)
@@ -1131,13 +1190,19 @@ def process(video, ffmpeg=None, stream=0, swap=False, match_video=False, video_s
             sec = k * FRAME / sr / 2           # position in the finished tracks (the mixed stream is twice as long)
             return "%d:%02d:%06.3f" % (int(sec) // 3600, int(sec) % 3600 // 60, sec % 60)
 
+        hraw = np.array([list(bytes(data[o + 7:o + 11]).ljust(4, b"\0")) for o, _ in frames[:n]], dtype=np.uint8)
         est = find_schedule(s, m)
+        payload_schedule = False
+        if est is None:
+            est = find_schedule(s, m, hraw)
+            payload_schedule = est is not None
         if est is None:
             raise SplitError(M["no_sched"].format(path=feat if save_features else "-"))
         P, Lm, mono_pc = est
         say("sched", p=P, lm=Lm, ls=P - Lm)
+        if payload_schedule:
+            say("payload_sched")
         coarse = lattice_labels(s, m, P, Lm, mono_pc=mono_pc, progress=prog(0.45, 0.6))
-        hraw = np.array([list(bytes(data[o + 7:o + 11]).ljust(4, b"\0")) for o, _ in frames[:n]], dtype=np.uint8)
         hv = hraw[:, 3] > H3_CUT
         h3_sep = float(hv[coarse == 1].mean() - hv[coarse == 0].mean()) if (coarse == 1).any() and (coarse == 0).any() else 0.0
         h3 = h3_vote(hraw) if h3_sep >= H3_MIN_SEP else None      # only where the byte really tells the sources apart
@@ -1145,7 +1210,7 @@ def process(video, ffmpeg=None, stream=0, swap=False, match_video=False, video_s
         lab, runs = segment_labels(s, m, P, Lm, mono_pc=mono_pc, prior=coarse, progress=prog(0.6, 0.75), h3=h3)
 
         nomlen = {1: P - Lm, 0: Lm}
-        ev_, _ = _evidence(s, m, mono_pc)
+        ev_, _ = _evidence(s, m, mono_pc, h3)
         runs, n_snap = snap_silence(runs, s, m, ev_)
         for b_, e_, t_ in runs:
             lab[b_:e_] = t_

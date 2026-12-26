@@ -5,6 +5,15 @@
 Splits the **PC-sound and microphone tracks** that get mixed into one audio stream after you repair a
 damaged NVIDIA ShadowPlay recording (for example with [untrunc](https://github.com/anthwlock/untrunc)).
 
+## v1.5.1 — experimental rebuild
+
+This pre-release keeps the current interface and packet-preserving output, but changes how chunk boundaries are decided:
+- The dynamic segmenter now uses the global alternating schedule as a weak anchor in low-evidence regions, including recordings with mostly stereo PC sound. Clear local audio evidence can still move boundaries.
+- When stereo/level analysis cannot find a schedule, the program makes a guarded second attempt using a repeating AAC payload-byte fingerprint. It requires repeated, consistent runs and measurable separation; it is not used when the normal detector succeeds.
+- The existing AAC packets are still copied without re-encoding.
+
+This is an experimental build. Synthetic regression tests are included, but it still needs comparison against the same real recordings that worked well in v1.3.
+
 ## The problem
 
 You record with ShadowPlay with *separate audio tracks* (game + mic). The recording gets corrupted
@@ -104,6 +113,9 @@ License: MIT. Author: kevin. Developed together with kloudi (Claude, Anthropic's
 
 <a name="ru"></a>
 ## RU
+
+> **v1.5.1 — экспериментальная сборка.** Глобальный ритм чередования теперь служит слабой опорой там, где звуковые признаки неуверенны; при неудаче обычного поиска программа дополнительно проверяет повторяющийся рисунок байтов AAC. Сегментация по-прежнему может подстраиваться под ясные локальные признаки. Сборка требует проверки на тех же реальных записях, на которых хорошо работала 1.3.
+
 > **v1.2:** перетаскивание видео в окно; режим «достать дорожки» работает и для видео с одной дорожкой
 > (получится видео без звука + отдельный аудиофайл); результаты не перезаписываются (`_fixed`, `_fixed1`, ...);
 > отчёты лежат в `Документы\ShadowPlay Track Splitter\Reports`; сохранение отдельных аудиофайлов — по галочке.
