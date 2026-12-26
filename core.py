@@ -55,6 +55,7 @@ MSG = {
         "ev_head": "    Places worth listening to ({n}; time in the finished video):",
         "graph": "    graph of the cut (open in a browser): {path}",
         "snap": "    borders moved onto the edge of PC silence: {n}",
+        "h3": "    payload-byte check: separation {sep:.2f}, used: {on}",
         "conf": "    border confidence: {hi} of {n} sure, {mid} medium, {lo} doubtful (mostly silence or unclear sound around them)",
         "ev_low": "the border between PC and microphone is a guess here (silence or unclear sound): a short piece of the other track is possible",
         "ev_shift": "the chunk schedule shifted (a chunk of {n} packets instead of {nom}): a click, a cut or swapped bits are possible",
@@ -111,6 +112,7 @@ MSG = {
         "ev_head": "    Места, которые стоит прослушать ({n}; время в готовом видео):",
         "graph": "    график разделения (открыть в браузере): {path}",
         "snap": "    границ передвинуто к краю тишины ПК: {n}",
+        "h3": "    проверка по байту данных: различие {sep:.2f}, применена: {on}",
         "conf": "    уверенность в границах: {hi} из {n} надёжные, {mid} средние, {lo} сомнительные (вокруг тишина или непонятный звук)",
         "ev_low": "граница между PC и микрофоном здесь поставлена наугад (тишина или неясный звук): возможен короткий кусочек чужой дорожки",
         "ev_shift": "расписание кусков сдвинулось (кусок из {n} пакетов вместо {nom}): возможны щелчок, обрыв или перепутанные кусочки",
@@ -391,7 +393,7 @@ def download_ffmpeg(progress=None, urls=None, cancelled=None):
     raise OSError(str(last))
 
 
-ALGO = "segment-dp + levels (sparse stereo) + edge confidence + silence snap"
+ALGO = "payload-byte vote + segment-dp + levels (sparse stereo) + edge confidence + silence snap"
 FFMPEG_LATEST_URL = "https://www.gyan.dev/ffmpeg/builds/release-version"
 FFMPEG_GITHUB_API = "https://api.github.com/repos/GyanD/codexffmpeg/releases/latest"   # same builds, fast CDN
 
@@ -669,7 +671,20 @@ def lattice_labels(s, m, P, Lm, mono_pc=False, switch_cost=150.0, progress=None)
     return (~mono_lab).astype(np.int8)
 
 
-def _evidence(s, m, mono_pc):
+H3_W, H3_SMOOTH, H3_CUT, H3_MIN_SEP = 1.0, 9, 160, 0.25
+
+
+def h3_vote(H):
+    """Extra vote from the 4th payload byte of every packet: it is high (~190) in PC chunks and lower (~110) in
+    microphone chunks, individually only ~80 % right, so it is smoothed over a few packets.  It tells
+    the chunks apart where the loudness cannot (mono PC sound), e.g. after a double block."""
+    if H is None or len(H) == 0:
+        return None
+    v = (np.asarray(H)[:, 3].astype(float) > H3_CUT) * 2.0 - 1.0
+    return np.convolve(v, np.ones(H3_SMOOTH) / H3_SMOOTH, mode="same")
+
+
+def _evidence(s, m, mono_pc, h3=None):
     """Per-packet vote: > 0 for PC, < 0 for the microphone, 0 = says nothing (digital silence, unclear).
     Returns (votes, stereo_rich)."""
     n = len(s)
@@ -694,10 +709,12 @@ def _evidence(s, m, mono_pc):
             mic_like = ((s >= fp - 0.03) & (m > 20)) | ((s >= fp - 0.01) & (m >= 3))
             low = s < 0.5
             e[low] -= 0.1 * np.where(mic_like, 1.0, np.where(s <= fp - 0.12, -1.0, 0.0))[low]
+    if h3 is not None:
+        e = e + H3_W * h3
     return e, stereo_rich
 
 
-def segment_labels(s, m, P, Lm, mono_pc=False, prior=None, lmin=8, progress=None):
+def segment_labels(s, m, P, Lm, mono_pc=False, prior=None, lmin=8, progress=None, h3=None):
     """Label of every packet: 1 = stereo (PC), 0 = mono (mic), plus the list of chunks.
 
     The recording is cut into alternating chunks (PC, mic, PC, ...).  A chunk normally has the
@@ -709,7 +726,7 @@ def segment_labels(s, m, P, Lm, mono_pc=False, prior=None, lmin=8, progress=None
     n = len(s)
     nom = {1: P - Lm, 0: Lm}
     lam, jump = (1.0, 20.0) if mono_pc else (0.5, 10.0)
-    e, stereo_rich = _evidence(s, m, mono_pc)
+    e, stereo_rich = _evidence(s, m, mono_pc, h3)
     if prior is not None and not stereo_rich:
         # little stereo sound to go by: stay close to the coarse labelling, only its borders may move
         e = e + PRIOR_W * (2.0 * prior - 1.0)
@@ -1120,7 +1137,12 @@ def process(video, ffmpeg=None, stream=0, swap=False, match_video=False, video_s
         P, Lm, mono_pc = est
         say("sched", p=P, lm=Lm, ls=P - Lm)
         coarse = lattice_labels(s, m, P, Lm, mono_pc=mono_pc, progress=prog(0.45, 0.6))
-        lab, runs = segment_labels(s, m, P, Lm, mono_pc=mono_pc, prior=coarse, progress=prog(0.6, 0.75))
+        hraw = np.array([list(bytes(data[o + 7:o + 11]).ljust(4, b"\0")) for o, _ in frames[:n]], dtype=np.uint8)
+        hv = hraw[:, 3] > H3_CUT
+        h3_sep = float(hv[coarse == 1].mean() - hv[coarse == 0].mean()) if (coarse == 1).any() and (coarse == 0).any() else 0.0
+        h3 = h3_vote(hraw) if h3_sep >= H3_MIN_SEP else None      # only where the byte really tells the sources apart
+        say("h3", sep=h3_sep, on=int(h3 is not None))
+        lab, runs = segment_labels(s, m, P, Lm, mono_pc=mono_pc, prior=coarse, progress=prog(0.6, 0.75), h3=h3)
 
         nomlen = {1: P - Lm, 0: Lm}
         ev_, _ = _evidence(s, m, mono_pc)
