@@ -49,6 +49,7 @@ MSG = {
         "agree": "    agreement with signal: stereo {a:.1f}%, mono {b:.1f}%",
         "low_agree": "    WARNING: low agreement - result may contain mixed-up pieces.",
         "dur": "    track length: PC {a:.2f} min, mic {b:.2f} min",
+        "filled": "    silence inserted for missing source blocks: PC {a:.1f} s, mic {b:.1f} s",
         "vdur": "    video length (picture only): {v:.2f} min",
         "stretch": "    stretching video by x{s:.4f} to match audio",
         "fit": "    {n} track: tempo changed by x{r:.4f} to match the video length (re-encoded)",
@@ -106,6 +107,7 @@ MSG = {
         "agree": "    согласие с признаками: стерео {a:.1f}%, моно {b:.1f}%",
         "low_agree": "    ВНИМАНИЕ: согласие низкое - в дорожках могут быть перепутанные кусочки.",
         "dur": "    длина дорожек: ПК {a:.2f} мин, микрофон {b:.2f} мин",
+        "filled": "    тишина в местах потерянных блоков: ПК {a:.1f} с, микрофон {b:.1f} с",
         "vdur": "    длина видео (только картинка): {v:.2f} мин",
         "stretch": "    растягиваю видео в {s:.4f} раза, чтобы совпало со звуком",
         "fit": "    дорожка {n}: темп изменён в {r:.4f} раза, чтобы совпало с длиной видео (перекодирование)",
@@ -393,7 +395,7 @@ def download_ffmpeg(progress=None, urls=None, cancelled=None):
     raise OSError(str(last))
 
 
-ALGO = "payload-byte vote + segment-dp + levels (sparse stereo) + edge confidence + silence snap"
+ALGO = "v1.3 schedule lattice + mono-PC and validated AAC cue + missing-block timeline fill + optional audio fit"
 FFMPEG_LATEST_URL = "https://www.gyan.dev/ffmpeg/builds/release-version"
 FFMPEG_GITHUB_API = "https://api.github.com/repos/GyanD/codexffmpeg/releases/latest"   # same builds, fast CDN
 
@@ -614,7 +616,54 @@ PRIOR_W = 0.15          # weight of the coarse labelling when the signal is weak
 STEREO_RICH = 0.30      # share of stereo packets (of all) from which the PC sound counts as 'mostly stereo'
 
 
-def find_schedule(s, m):
+def packet_payload_features(data, frames, count):
+    """Read the first four AAC payload bytes from each ADTS packet."""
+    out = []
+    for offset, _length in frames[:count]:
+        header_len = 7 if (data[offset + 1] & 1) else 9
+        out.append(list(bytes(data[offset + header_len:offset + header_len + 4]).ljust(4, bytes([0]))))
+    return np.asarray(out, dtype=np.uint8)
+
+
+def _payload_schedule(H):
+    """Last-resort schedule estimate from a repeating AAC payload pattern."""
+    if H is None:
+        return None
+    H = np.asarray(H)
+    if H.ndim != 2 or H.shape[1] < 4 or len(H) < 70 * 8:
+        return None
+    v = (H[:, 3].astype(float) > H3_CUT).astype(float) * 2.0 - 1.0
+    sm = np.convolve(v, np.ones(H3_SMOOTH) / H3_SMOOTH, mode="same")
+    mono = sm < 0.0
+    d = np.diff(np.r_[0, mono.astype(np.int8), 0])
+    starts = np.where(d == 1)[0]
+    ends = np.where(d == -1)[0]
+    lengths = ends - starts
+    good = (lengths >= 35) & (lengths <= 60)
+    starts, lengths = starts[good], lengths[good]
+    if len(starts) < 12:
+        return None
+    gaps = np.diff(starts)
+    gaps = gaps[(gaps >= 70) & (gaps <= 140)]
+    if len(gaps) < 10:
+        return None
+    period = int(round(float(np.median(gaps))))
+    mic_len = int(round(float(np.median(lengths))))
+    if not (70 <= period <= 140 and 35 <= mic_len <= 60 and mic_len < period):
+        return None
+    tolerance = max(8, int(round(period * 0.10)))
+    if float(np.mean(np.abs(gaps - period) <= tolerance)) < 0.70:
+        return None
+    idx = np.arange(len(sm))
+    best_sep = -np.inf
+    for phase in range(period):
+        mic = ((idx - phase) % period) < mic_len
+        if mic.any() and (~mic).any():
+            best_sep = max(best_sep, float(np.mean(sm[~mic]) - np.mean(sm[mic])))
+    return (period, mic_len, True) if best_sep >= 0.15 else None
+
+
+def find_schedule(s, m, H=None):
     """(period, mic chunk length, mono_pc) of the interleaving, or None if the sound is not interleaved.
     The microphone chunks are dual-mono; digital silence of the PC looks mono as well and is ignored."""
     stereo = float(np.mean(s > 1.0)) >= MONO_PC
@@ -625,16 +674,22 @@ def find_schedule(s, m):
     q = ((s >= 0.40) & (s < 0.5)).astype(np.int8)                  # microphone-like packet
     sm = (np.convolve(q, np.ones(5), "same") >= 3).astype(np.int8)  # remove isolated outliers
     r = _period_from(sm, 20)
-    return (r[0], r[1], True) if r else None
+    if r:
+        return r[0], r[1], True
+    return _payload_schedule(H)
 
 
 # NOTE on the name `mono_pc`: it is True whenever the PC sound has too few stereo packets to tell PC from the
 # microphone by stereo alone (almost always mono PC sound, or less than SPARSE_STEREO of stereo packets); the
 # sound levels (s, m) are then used as evidence as well.
-def lattice_labels(s, m, P, Lm, mono_pc=False, switch_cost=150.0, progress=None):
-    """Coarse labelling: chunks follow a strict schedule of period P, rare phase shifts are allowed but
-    expensive.  Robust where the signal is weak (quiet or mono-sounding passages), but the real chunk
-    lengths jitter by a packet or two, so its borders drift: segment_labels() refines them."""
+def lattice_labels(s, m, P, Lm, mono_pc=False, switch_cost=150.0,
+                   progress=None, h3=None):
+    """Schedule-first packet labelling, preserving the robust v1.3 phase tracker.
+
+    PC is label 1 and microphone is label 0. The alternating schedule is the
+    backbone; channel balance, level and an independently validated AAC cue
+    help it keep its phase through mono or ambiguous passages.
+    """
     n = len(s)
     e = np.zeros(n)
     low = s < 0.5
@@ -645,6 +700,9 @@ def lattice_labels(s, m, P, Lm, mono_pc=False, switch_cost=150.0, progress=None)
     if mono_pc:
         e[(s < PC_MONO_S) & (m > 2)] = 0.7
         e[(s >= MIC_S) & (s < 0.5)] = -0.4
+    if h3 is not None:
+        e = e + H3_W * np.asarray(h3)
+
     phi = np.arange(P)
     T = ((np.arange(P)[:, None] - phi[None, :]) % P) < Lm
     SG = np.where(T, -1.0, 1.0)
@@ -668,7 +726,7 @@ def lattice_labels(s, m, P, Lm, mono_pc=False, switch_cost=150.0, progress=None)
         if not stay[i, cur]:
             cur = int(g[i])
     mono_lab = ((np.arange(n) - phases) % P) < Lm
-    return (~mono_lab).astype(np.int8)
+    return (~mono_lab).astype(np.int8), phases
 
 
 H3_W, H3_SMOOTH, H3_CUT, H3_MIN_SEP = 1.0, 9, 160, 0.25
@@ -905,24 +963,32 @@ def decode_pcm(ff, path, aidx=0, start=0.0, dur=None, rate=48000, ch=2):
     return np.frombuffer(raw, dtype=np.int16).reshape(-1, ch)
 
 
-def build_tracks(data, frames, runs, n):
-    """Cut the interleaved packet stream into two tracks (bit-exact).
-
-    Each track is simply its own chunks one after another: nothing is inserted, nothing is shifted.
-    (When one track delivers two chunks in a row, the other one is not lost - it is only late.)"""
+def build_tracks(data, frames, runs, n, P, Lm, sil):
+    """Rebuild each source timeline, filling genuinely missing AAC blocks with silence."""
     stereo, mono = bytearray(), bytearray()
-    for b, e, t in runs:
-        # The decoder smears each PC -> mic switch over 1 packet: the stereo run looks 1 packet
-        # longer and the mono run 1 packet shorter. Restore the true packet borders.
+    nom = {1: P - Lm, 0: Lm}
+    filled = {1: 0, 0: 0}
+    for k, (b, e, t) in enumerate(runs):
         if t == 1:
-            pb, pe = b, (n if e >= n else min(e, n) - 1)
+            pb, pe, out, other = b, min(e, n) - 1, stereo, mono
+            if e >= n:
+                pe = n
         else:
-            pb, pe = max(b - 1, 0), e
+            pb, pe, out, other = max(b - 1, 0), e, mono, stereo
         if pe > pb:
-            chunk = data[frames[pb][0]: frames[pe - 1][0] + frames[pe - 1][1]]
-            (stereo if t == 1 else mono).extend(chunk)
-    return stereo, mono
-
+            out += data[frames[pb][0]:frames[pe - 1][0] + frames[pe - 1][1]]
+        if 0 < k < len(runs) - 1:
+            ln = e - b
+            cnt = int(round(ln / nom[t]))
+            true_other = (nom[1 - t] - 1) if t == 0 else (nom[1 - t] + 1)
+            miss = (cnt - 1) * true_other
+            if cnt <= 1 and ln < nom[t] - 3:
+                out += sil * (nom[t] - ln)
+                filled[t] += nom[t] - ln
+            if miss > 0:
+                other += sil * miss
+                filled[1 - t] += miss
+    return stereo, mono, filled
 
 # ----------------------------------------------------- normal videos: tracks
 AUDIO_EXT = {"aac": ".m4a", "mp3": ".mp3", "opus": ".opus", "vorbis": ".ogg", "flac": ".flac",
@@ -1111,14 +1177,14 @@ def process(video, ffmpeg=None, stream=0, swap=False, match_video=False, video_s
             say("mismatch", a=len(s), b=len(frames))
         n = min(len(s), len(frames))
         s, m = s[:n], m[:n]
+        hraw = packet_payload_features(data, frames, n)
         rd_, bn_ = reports_dir(), os.path.basename(base)
         fsuf = unique_suffix(["{d}/{b}_features{n}.npz"], d=rd_, b=bn_)      # never overwrite an earlier run
         feat = os.path.join(rd_, "%s_features%s.npz" % (bn_, fsuf))
         rfiles = []
         if save_features:   # small diagnostic file; lets the schedule be analysed without the video
             np.savez_compressed(feat, s=s.astype(np.float16), m=m.astype(np.float16),
-                                L=np.array([ln for _, ln in frames], dtype=np.uint16),
-                                H=np.array([list(bytes(data[o + 7:o + 11]).ljust(4, b"\0")) for o, _ in frames], dtype=np.uint8))
+                                L=np.array([ln for _, ln in frames], dtype=np.uint16), H=hraw)
 
         def stamp_m(sec):
             return "%d:%06.3f" % (int(sec) // 60, sec - 60 * (int(sec) // 60))
@@ -1131,25 +1197,23 @@ def process(video, ffmpeg=None, stream=0, swap=False, match_video=False, video_s
             sec = k * FRAME / sr / 2           # position in the finished tracks (the mixed stream is twice as long)
             return "%d:%02d:%06.3f" % (int(sec) // 3600, int(sec) % 3600 // 60, sec % 60)
 
-        est = find_schedule(s, m)
+        est = find_schedule(s, m, hraw)
         if est is None:
             raise SplitError(M["no_sched"].format(path=feat if save_features else "-"))
         P, Lm, mono_pc = est
         say("sched", p=P, lm=Lm, ls=P - Lm)
-        coarse = lattice_labels(s, m, P, Lm, mono_pc=mono_pc, progress=prog(0.45, 0.6))
-        hraw = np.array([list(bytes(data[o + 7:o + 11]).ljust(4, b"\0")) for o, _ in frames[:n]], dtype=np.uint8)
+        coarse, _ = lattice_labels(s, m, P, Lm, mono_pc=mono_pc,
+                                    progress=prog(0.45, 0.6))
         hv = hraw[:, 3] > H3_CUT
         h3_sep = float(hv[coarse == 1].mean() - hv[coarse == 0].mean()) if (coarse == 1).any() and (coarse == 0).any() else 0.0
-        h3 = h3_vote(hraw) if h3_sep >= H3_MIN_SEP else None      # only where the byte really tells the sources apart
+        h3 = h3_vote(hraw) if h3_sep >= H3_MIN_SEP else None
         say("h3", sep=h3_sep, on=int(h3 is not None))
-        lab, runs = segment_labels(s, m, P, Lm, mono_pc=mono_pc, prior=coarse, progress=prog(0.6, 0.75), h3=h3)
 
+        lab, phases = lattice_labels(s, m, P, Lm, mono_pc=mono_pc, h3=h3,
+                                     progress=prog(0.6, 0.75))
+        runs = label_runs(lab)
         nomlen = {1: P - Lm, 0: Lm}
-        ev_, _ = _evidence(s, m, mono_pc)
-        runs, n_snap = snap_silence(runs, s, m, ev_)
-        for b_, e_, t_ in runs:
-            lab[b_:e_] = t_
-        say("snap", n=n_snap)
+        ev_, _ = _evidence(s, m, mono_pc, h3)
         epos, econf, einfo = edge_confidence(ev_, runs)
         n_hi, n_lo = int(np.sum(econf >= 0.5)), int(np.sum(econf < 0.2))
         say("conf", n=len(epos), hi=n_hi, mid=len(epos) - n_hi - n_lo, lo=n_lo)
@@ -1188,7 +1252,9 @@ def process(video, ffmpeg=None, stream=0, swap=False, match_video=False, video_s
                 rfiles.append(gpath)
             except Exception:
                 pass
-        stereo, mono = build_tracks(data, frames, runs, n)
+        sil = silent_packet(ff, data, frames, m, sr, ch)
+        stereo, mono, filled = build_tracks(data, frames, runs, n, P, Lm, sil)
+        say("filled", a=filled[1] * FRAME / sr, b=filled[0] * FRAME / sr)
         if swap:
             stereo, mono = mono, stereo
         rtexts = {"low": M["ev_low"], "double": M["ev_double"]}
@@ -1245,11 +1311,14 @@ def process(video, ffmpeg=None, stream=0, swap=False, match_video=False, video_s
             say("stretch", s=scale)
         elif vdur and max(dur_a, dur_b) - vdur > 0.02 * vdur:
             say("hint_stretch", d=(max(dur_a, dur_b) - vdur) / 60)
+        fit_scales = (1.0, 1.0)
         if fit_audio and vdur and not match_video:
-            # the other way round: the SOUND is sped up / slowed down (re-encoded, pitch stays) to the video length
+            # Keep video timestamps unchanged; fit both reconstructed tracks to its duration.
+            fit_scales = (vdur / dur_a if dur_a else 1.0, vdur / dur_b if dur_b else 1.0)
+            original_dur_a, original_dur_b = dur_a, dur_b
             for which in ("a", "b"):
                 src = fa if which == "a" else fb
-                ratio = (dur_a if which == "a" else dur_b) / vdur
+                ratio = (original_dur_a if which == "a" else original_dur_b) / vdur
                 if abs(ratio - 1.0) < 0.0005 or not 0.1 <= ratio <= 10.0:
                     continue
                 tmp = src + ".fit"
@@ -1267,6 +1336,8 @@ def process(video, ffmpeg=None, stream=0, swap=False, match_video=False, video_s
                     raise SplitError(M["e_mux"].format(a=fa, b=fb))
                 os.replace(tmp, src)
                 say("fit", n="PC" if which == "a" else "Mic", r=ratio)
+            # Final output tracks now target the unchanged video duration.
+            dur_a = dur_b = vdur
 
         vg = video_gaps(ff, video)
         if vg:
@@ -1324,8 +1395,7 @@ def process(video, ffmpeg=None, stream=0, swap=False, match_video=False, video_s
         say("ev_head", n=len(listen))
         for sec_, txt in listen[:150]:
             log("      %s - %s" % (stamp_m(sec_), txt))
-        scl = (vdur / dur_a if (fit_audio and vdur and not match_video and dur_a) else 1.0,
-               vdur / dur_b if (fit_audio and vdur and not match_video and dur_b) else 1.0)
+        scl = fit_scales
         zones = review_zones(runs, lab, n, low_edges[:150], odd_items, rtexts, swap=swap, scale=scl)
         rv = {"name": os.path.basename(base), "sources": [(out, 0), (out, 1)], "zones": zones, "verdict": review_base, "files": rfiles}
         outputs = {"video": out, "pc": ma, "mic": mb, "listen": listen, "review": rv, "audio_min": max(dur_a, dur_b) / 60,

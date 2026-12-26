@@ -1,26 +1,47 @@
-"""Tracks are plain concatenations of their own chunks: nothing is inserted, nothing is shifted,
-and a track that delivered two chunks in a row does not make the other one 'lose' anything."""
-import os, sys
-sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
+# -*- coding: utf-8 -*-
+"""A missing alternating source block is restored as silence at that point in its timeline."""
+import os
+import sys
+
+sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), ".."))
 import core
 
 
-def build(pc_double_at=20):
-    runs, pos = [], 0
-    for k in range(40):
-        ln = 96 if k == pc_double_at else 48       # two PC chunks in a row (mic delivered nothing between)
-        runs.append((pos, pos + ln, 1)); pos += ln
-        runs.append((pos, pos + 46, 0)); pos += 46
-    n = pos
-    data = bytes(i % 251 for i in range(n))
-    frames = [(i, 1) for i in range(n)]
-    st, mo = core.build_tracks(data, frames, runs, n)
-    return runs, data, st, mo
+P, Lm = 94, 46
+runs = []
+pos = 0
+for _ in range(3):
+    runs.append((pos, pos + 48, 1)); pos += 48
+    runs.append((pos, pos + 46, 0)); pos += 46
+runs.append((pos, pos + 96, 1)); pos += 96  # two PC blocks; the Mic block between them is absent
+runs.append((pos, pos + 46, 0)); pos += 46
+runs.append((pos, pos + 48, 1)); pos += 48
+runs.append((pos, pos + 46, 0)); pos += 46
+n = pos
+data = bytes(i % 251 for i in range(n))
+frames = [(i, 1) for i in range(n)]
+sil = b"\xfe"
 
+st, mo, filled = core.build_tracks(data, frames, runs, n, P, Lm, sil)
+assert filled[0] == 47, filled
+assert filled[1] == 0, filled
 
-runs, data, st, mo = build()
-exp_pc = b"".join(data[b:e - 1] for b, e, t in runs if t == 1)          # PC runs lose their last (smeared) packet
-exp_mic = b"".join(data[max(b - 1, 0):e] for b, e, t in runs if t == 0)
-assert bytes(st) == exp_pc and bytes(mo) == exp_mic
-print("lengths", len(st), len(mo))
+exp_pc = bytearray()
+exp_mic = bytearray()
+for k, (b, e, t) in enumerate(runs):
+    if t == 1:
+        pb, pe = b, (n if e >= n else e - 1)
+        if pe > pb:
+            exp_pc.extend(data[pb:pe])
+    else:
+        pb, pe = max(b - 1, 0), e
+        if pe > pb:
+            exp_mic.extend(data[pb:pe])
+    if 0 < k < len(runs) - 1 and t == 1 and e - b >= 2 * (P - Lm) - 2:
+        exp_mic.extend(sil * 47)
+
+assert bytes(st) == bytes(exp_pc)
+assert bytes(mo) == bytes(exp_mic)
+assert bytes(mo).count(sil) == 47
+print("PC", len(st), "Mic", len(mo), "filled", filled)
 print("OK")

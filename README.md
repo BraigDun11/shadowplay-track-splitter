@@ -5,6 +5,14 @@
 Splits the **PC-sound and microphone tracks** that get mixed into one audio stream after you repair a
 damaged NVIDIA ShadowPlay recording (for example with [untrunc](https://github.com/anthwlock/untrunc)).
 
+## v1.5.2 — v1.3 schedule core, modern interface, video-timeline audio fit
+
+This experimental build restores the v1.3 schedule-lattice labelling approach while keeping the v1.4.35 interface and diagnostics. Missing source blocks are represented by silence at their original positions so the two tracks do not drift relative to each other. This is separate from matching the overall track duration to the video.
+
+By default, the video is **not** slowed down. Both audio tracks are pitch-preserving time-fitted to the video duration and re-encoded. The old “stretch video to audio” mode remains available as an explicit alternative.
+
+This is still an experimental build and needs A/B testing on real recordings.
+
 ## The problem
 
 You record with ShadowPlay with *separate audio tracks* (game + mic). The recording gets corrupted

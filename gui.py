@@ -33,7 +33,7 @@ except Exception:  # pragma: no cover
     DND_FILES = TkinterDnD = None
     HAVE_DND = False
 
-APP_VERSION = "1.4.35"
+APP_VERSION = "1.5.2"
 
 # Where the "support the author" button leads. Leave empty to hide the button until a page exists.
 DONATE_URL = ""
@@ -80,10 +80,10 @@ UI = {
         "drop": "Drop a video here or click to choose",
         "modes": ["Split mixed audio tracks", "Extract audio tracks from a normal video"],
         "swap": "Swap the audio tracks",
-        "stretch": "Stretch video to the audio length",
+        "stretch": "Stretch video to the audio length (slows the picture)",
         "save": "Save audio tracks as separate files",
         "only_audio": "Audio only - no video file (saves disk space)",
-        "fit": "Fit the sound to the video length (re-encodes the sound)",
+        "fit": "Fit sound to video length (re-encodes audio; keeps video speed)",
         "video_sound": "Sound in the video",
         "no_audio": "No sound",
         "all": "All",
@@ -200,10 +200,10 @@ UI = {
         "drop": "Перетащи или нажми, чтобы выбрать",
         "modes": ["Разделить смешанные аудиодорожки", "Достать аудиодорожки из обычного видео"],
         "swap": "Поменять аудиодорожки местами",
-        "stretch": "Растянуть видео под длину звука",
+        "stretch": "Растянуть видео под длину звука (замедляет видео)",
         "save": "Сохранить аудиодорожки отдельными файлами",
         "only_audio": "Только аудио - без видеофайла (экономит место)",
-        "fit": "Подогнать звук под длину видео (звук перекодируется)",
+        "fit": "Подогнать звук под длину видео (видео не замедляется, звук перекодируется)",
         "video_sound": "Звук в видео",
         "no_audio": "Без звука",
         "all": "Все",
@@ -355,10 +355,10 @@ class App:
         self.streams = []
         self.mode = 0                       # 0 = split mixed tracks, 1 = extract
         self.swap = False
-        self.stretch = True
+        self.stretch = False
         self.save = False
         self.audio_only = False
-        self.fitsnd = False
+        self.fitsnd = True
         self.save_choice = 0                # repair: 0 both / 1 PC / 2 mic ; extract: 0 all / i = track i
         self.keep_idx = 0                   # extract: 0 = no sound, i = track i stays in the video
         self.progress = 0.0
