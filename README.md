@@ -1,9 +1,20 @@
 # ShadowPlay Track Splitter v2 — clean-room workbench
 
-This branch contains a new v2 alpha source package. It is independent of the legacy application implementation. Download the source ZIP below, extract it, and follow its README.
+This branch records the v2 clean-room prototype. Legacy 1.x code and releases on `main` are unchanged.
 
-- [Source package](./ShadowPlayTrackSplitter-v2.0.0-alpha.1-source.zip)
-- App scope: inspect AAC packet structure, create provisional alternating blocks from a user-confirmed anchor, manually review, and export AAC packets without re-encoding.
-- It does not yet claim fully automatic PC/Mic classification. Silence is not interpreted as missing data. Video duration fitting is out of scope.
+The runnable alpha source archive is attached separately in the project conversation as:
+`ShadowPlayTrackSplitter-v2.0.0-alpha.1-source.zip`
 
-The workflow builds a Windows x64 executable as a GitHub Actions artifact. This branch does not modify main or any previous release.
+## Scope of this alpha
+
+- Open repaired M4A/AAC and inspect packet-level features.
+- Estimate a repeated block length as a navigation hint (not a source decision).
+- Let the operator mark a known block as PC or Mic, suggest alternation, review/edit boundaries, save a project and export assigned AAC packets without re-encoding.
+- Treat silence as valid content. Do not infer missing data from silence.
+- Do not alter video timestamps, fit audio duration, or insert silence to equalize tracks.
+
+## Status
+
+This is an engineering workbench, not a fully automatic splitter. Alternating labels are provisional and must be reviewed. The sample-derived estimate of about 47 AAC packets per block is uncertain; nearby candidates also occur. A successful byte-preservation export validates the remuxing path, not the correctness of PC/Mic classification.
+
+To run on Windows, extract the attached source archive and follow its `README.md`. Python dependencies and FFmpeg are required. This branch is intentionally kept separate from all previous versions.
