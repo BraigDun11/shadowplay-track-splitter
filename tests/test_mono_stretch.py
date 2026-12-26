@@ -22,7 +22,7 @@ for i in range(n):
         m[i] = 1.4 if mono_game else rng.uniform(10, 500)
 sc = core.find_schedule(s, m)
 assert sc is not None and sc[:2] == (P, L), sc
-coarse, _ = core.lattice_labels(s, m, P, L, mono_pc=sc[2])
+coarse = core.lattice_labels(s, m, P, L, mono_pc=sc[2])
 lab, _ = core.segment_labels(s, m, P, L, mono_pc=sc[2], prior=coarse)
 acc = float((lab == truth).mean())
 print("accuracy %.3f" % acc)
