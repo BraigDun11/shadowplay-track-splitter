@@ -963,6 +963,26 @@ def decode_pcm(ff, path, aidx=0, start=0.0, dur=None, rate=48000, ch=2):
     return np.frombuffer(raw, dtype=np.int16).reshape(-1, ch)
 
 
+def silent_packet(ffmpeg, data, frames, m, sr, ch):
+    """One AAC packet of digital silence: taken from the file itself if possible."""
+    cnt = collections.Counter()
+    for i in np.where(m < 0.5)[0][:5000]:
+        if i < len(frames):
+            o, l = frames[i]
+            cnt[bytes(data[o:o + l])] += 1
+    if cnt:
+        pk, c = cnt.most_common(1)[0]
+        if c >= 3:
+            return pk
+    r = _run([ffmpeg, "-v", "error", "-f", "lavfi", "-i",
+              "anullsrc=r=%d:cl=%s" % (sr, "stereo" if ch == 2 else "mono"),
+              "-t", "1", "-c:a", "aac", "-f", "adts", "-"])
+    d = r.stdout
+    fr = parse_adts(d)
+    o, l = fr[len(fr) // 2]
+    return d[o:o + l]
+
+
 def build_tracks(data, frames, runs, n, P, Lm, sil):
     """Rebuild each source timeline, filling genuinely missing AAC blocks with silence."""
     stereo, mono = bytearray(), bytearray()
@@ -1240,7 +1260,7 @@ def process(video, ffmpeg=None, stream=0, swap=False, match_video=False, video_s
                     "audio_only": bool(audio_only), "date": _t.strftime("%Y-%m-%d %H:%M:%S")}
             np.savez_compressed(feat, s=s.astype(np.float16), m=m.astype(np.float16),
                                 L=np.array([ln for _, ln in frames], dtype=np.uint16),
-                                H=np.array([list(bytes(data[o + 7:o + 11]).ljust(4, b"\0")) for o, _ in frames], dtype=np.uint8),
+                                H=hraw,
                                 labels=lab.astype(np.uint8), edge_pos=epos, edge_conf=econf.astype(np.float16),
                                 edge_info=einfo, meta=np.array(json.dumps(meta)))
             rfiles.append(feat)
