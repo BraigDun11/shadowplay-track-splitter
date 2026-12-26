@@ -250,7 +250,7 @@ def packet_payload_features(data, frames, count):
     for offset, _length in frames[:count]:
         # ADTS protection_absent=1 means a 7-byte header; otherwise CRC adds 2 bytes.
         header_len = 7 if (data[offset + 1] & 1) else 9
-        out.append(list(bytes(data[offset + header_len:offset + header_len + 4]).ljust(4, b"\\0")))
+        out.append(list(bytes(data[offset + header_len:offset + header_len + 4]).ljust(4, bytes([0]))))
     return np.asarray(out, dtype=np.uint8)
 
 
