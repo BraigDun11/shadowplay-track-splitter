@@ -5,6 +5,14 @@
 Splits the **PC-sound and microphone tracks** that get mixed into one audio stream after you repair a
 damaged NVIDIA ShadowPlay recording (for example with [untrunc](https://github.com/anthwlock/untrunc)).
 
+## v1.5.1 — experimental v1.3-based rebuild
+
+This experimental build deliberately returns to the **v1.3 packet-schedule and track-assembly core**. It keeps the established AAC packet cutting and silence handling, while adding two fallback schedule detectors used only when the original v1.3 detector cannot find the interleaving:
+- later stereo/level-based cues for mono-PC or sparse-stereo recordings;
+- a guarded repeating AAC payload-byte pattern for especially ambiguous cases.
+
+When the original v1.3 detector succeeds, its schedule and packet labelling path remain unchanged. The fallback is covered by a synthetic regression test; real recordings still need an A/B comparison with v1.3.
+
 ## The problem
 
 You record with ShadowPlay with *separate audio tracks* (game + mic). The recording gets corrupted
@@ -98,6 +106,9 @@ License: MIT. Author: [BraigDun11](https://github.com/BraigDun11). Developed tog
 
 <a name="ru"></a>
 ## RU
+
+> **v1.5.1 — экспериментальная сборка на основе v1.3.** Основная нарезка AAC-пакетов и сборка дорожек возвращены к алгоритму 1.3. Если его исходный поиск расписания не срабатывает, включаются два запасных способа: по стерео/уровню звука и по повторяющемуся рисунку байтов AAC. Когда распознавание v1.3 срабатывает, его путь разметки остаётся прежним. Запасной метод покрыт синтетическим тестом; результат ещё нужно сравнить с v1.3 на реальных записях.
+
 > **v1.2:** перетаскивание видео в окно; режим «достать дорожки» работает и для видео с одной дорожкой
 > (получится видео без звука + отдельный аудиофайл); результаты не перезаписываются (`_fixed`, `_fixed1`, ...);
 > отчёты лежат в `Документы\ShadowPlay Track Splitter\Reports`; сохранение отдельных аудиофайлов — по галочке.

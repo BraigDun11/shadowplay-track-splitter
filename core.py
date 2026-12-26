@@ -39,6 +39,7 @@ MSG = {
                     "separate tracks, use the 'Extract tracks' mode instead. Otherwise the recording may be too short "
                     "or structured differently. A diagnostic file was saved: {path}",
         "sched": "    schedule: period {p} packets (mono chunk {lm}, stereo chunk {ls})",
+        "payload_sched": "    schedule fallback: recurring AAC payload pattern",
         "s4": "4/5 Splitting. Schedule shifts found: {n}",
         "shift_at": "      around {t}",
         "agree": "    agreement with signal: stereo {a:.1f}%, mono {b:.1f}%",
@@ -83,6 +84,7 @@ MSG = {
                     "раздельные, используйте режим «Достать дорожки». Иначе запись может быть слишком короткой "
                     "или устроена иначе. Диагностический файл сохранён: {path}",
         "sched": "    расписание: период {p} пакетов (моно-кусок {lm}, стерео-кусок {ls})",
+        "payload_sched": "    запасной поиск расписания: повторяющийся рисунок данных AAC",
         "s4": "4/5 Разделяю. Сдвигов расписания найдено: {n}",
         "shift_at": "      около {t}",
         "agree": "    согласие с признаками: стерео {a:.1f}%, моно {b:.1f}%",
@@ -272,25 +274,113 @@ def frame_features(stream, channels, total_frames=None, progress=None):
 
 
 # ------------------------------------------------------- chunk schedule
-def estimate_period(s):
-    """Find the schedule period and the length of the mono (microphone) chunk.
-    The microphone track has L == R exactly, so s == 0 on its chunks."""
-    mono = s < 0.5
-    d = np.diff(np.r_[0, mono.astype(np.int8), 0])
-    st = np.where(d == 1)[0]
-    en = np.where(d == -1)[0]
-    ln = en - st
-    cand = ln[(ln >= 35) & (ln <= 60)]
-    if len(cand) < 20:
+H3_CUT = 160
+H3_SMOOTH = 9
+H3_WEIGHT = 0.7
+MONO_PC_S = 0.36
+MIC_S = 0.41
+
+
+def _period_from(mono, need):
+    """Robust period estimate from recurring microphone-like runs."""
+    d = np.diff(np.r_[0, np.asarray(mono, dtype=np.int8), 0])
+    starts = np.where(d == 1)[0]
+    ends = np.where(d == -1)[0]
+    lengths = ends - starts
+    cand = lengths[(lengths >= 35) & (lengths <= 60)]
+    if len(cand) < need:
         return None
     lm = collections.Counter(cand.tolist()).most_common(1)[0][0]
-    sp = np.diff(st[ln == lm])
-    sp = sp[(sp > 60) & (sp < 140)]
-    if len(sp) < 20:
+    gaps = np.diff(starts[lengths == lm])
+    gaps = gaps[(gaps > 60) & (gaps < 140)]
+    if len(gaps) < need:
         return None
-    return collections.Counter(sp.tolist()).most_common(1)[0][0], lm
+    return collections.Counter(gaps.tolist()).most_common(1)[0][0], lm
 
 
+def h3_vote(H):
+    """Smoothed, deliberately weak vote from the fourth AAC payload byte."""
+    if H is None or len(H) == 0:
+        return None
+    v = (np.asarray(H)[:, 3].astype(float) > H3_CUT).astype(float) * 2.0 - 1.0
+    return np.convolve(v, np.ones(H3_SMOOTH) / H3_SMOOTH, mode="same")
+
+
+def _payload_schedule(H):
+    """Last-resort schedule estimate from a repeating AAC payload-byte fingerprint.
+
+    This path is used only when decoded audio features cannot find a schedule.
+    It requires many repeated runs, stable spacing, and clear separation of phases.
+    """
+    if H is None:
+        return None
+    H = np.asarray(H)
+    if H.ndim != 2 or H.shape[1] < 4 or len(H) < 70 * 8:
+        return None
+    v = (H[:, 3].astype(float) > H3_CUT).astype(float) * 2.0 - 1.0
+    sm = np.convolve(v, np.ones(H3_SMOOTH) / H3_SMOOTH, mode="same")
+    mono = sm < 0.0
+    d = np.diff(np.r_[0, mono.astype(np.int8), 0])
+    starts = np.where(d == 1)[0]
+    ends = np.where(d == -1)[0]
+    lengths = ends - starts
+    good = (lengths >= 35) & (lengths <= 60)
+    starts, lengths = starts[good], lengths[good]
+    if len(starts) < 12:
+        return None
+
+    gaps = np.diff(starts)
+    gaps = gaps[(gaps >= 70) & (gaps <= 140)]
+    if len(gaps) < 10:
+        return None
+    period = int(round(float(np.median(gaps))))
+    mic_len = int(round(float(np.median(lengths))))
+    if not (70 <= period <= 140 and 35 <= mic_len <= 60 and mic_len < period):
+        return None
+    tolerance = max(8, int(round(period * 0.10)))
+    if float(np.mean(np.abs(gaps - period) <= tolerance)) < 0.70:
+        return None
+
+    idx = np.arange(len(sm))
+    best_sep = -np.inf
+    for phase in range(period):
+        mic = ((idx - phase) % period) < mic_len
+        if mic.any() and (~mic).any():
+            sep = float(np.mean(sm[~mic]) - np.mean(sm[mic]))
+            best_sep = max(best_sep, sep)
+    if best_sep < 0.15:
+        return None
+    return period, mic_len
+
+
+def detect_schedule(s, m, H=None):
+    """Keep the v1.3 detector first, then try later audio cues, then AAC payload data.
+
+    Returns (period, mic_len, mono_pc, h3_vote, used_payload_fallback).
+    """
+    legacy = estimate_period(s)
+    if legacy is not None:
+        return legacy[0], legacy[1], False, None, False
+
+    stereo_share = float(np.mean(s > 1.0))
+    if stereo_share >= 0.05:
+        found = _period_from(s < 0.5, 20) or _period_from((s < 0.5) & (m >= 1), 12)
+        if found:
+            return found[0], found[1], stereo_share < 0.15, None, False
+
+    mic_like = ((s >= 0.40) & (s < 0.5)).astype(np.int8)
+    smooth = (np.convolve(mic_like, np.ones(5), "same") >= 3).astype(np.int8)
+    found = _period_from(smooth, 20)
+    if found:
+        return found[0], found[1], True, None, False
+
+    found = _payload_schedule(H)
+    if found:
+        return found[0], found[1], True, h3_vote(H), True
+    return None
+
+
+def lattice_labels(s, m, P, Lm, switch_cost=150.0, progress=None, mono_pc=False, h3=None):
 def lattice_labels(s, m, P, Lm, switch_cost=150.0, progress=None):
     """Label of every packet: 1 = stereo (PC), 0 = mono (mic).
     Chunks follow a strict schedule of period P; rare phase shifts are allowed
@@ -307,6 +397,11 @@ def lattice_labels(s, m, P, Lm, switch_cost=150.0, progress=None):
     if stereo_share < 0.05:
         e[low & (m >= 30)] = -1.0
         e[low & (m >= 5) & (m < 30)] = -0.4
+    if mono_pc:
+        e[(s < MONO_PC_S) & (m > 2)] = 0.7
+        e[(s >= MIC_S) & (s < 0.5)] = -0.4
+    if h3 is not None:
+        e += H3_WEIGHT * np.asarray(h3)
     phi = np.arange(P)
     T = ((np.arange(P)[:, None] - phi[None, :]) % P) < Lm
     SG = np.where(T, -1.0, 1.0)
@@ -559,21 +654,25 @@ def process(video, ffmpeg=None, stream=0, swap=False, match_video=False, video_s
             say("mismatch", a=len(s), b=len(frames))
         n = min(len(s), len(frames))
         s, m = s[:n], m[:n]
+        hraw = packet_payload_features(data, frames, n)
         feat = os.path.join(reports_dir(), os.path.basename(base) + "_features.npz")
         if save_features:   # small diagnostic file; lets the schedule be analysed without the video
-            np.savez_compressed(feat, s=s.astype(np.float16), m=m.astype(np.float16))
+            np.savez_compressed(feat, s=s.astype(np.float16), m=m.astype(np.float16), H=hraw)
 
         def stamp(k):
             sec = int(k * FRAME / sr)
             return "%d:%02d:%02d" % (sec // 3600, sec % 3600 // 60, sec % 60)
 
-        est = estimate_period(s)
+        est = detect_schedule(s, m, hraw)
         if est is None:
-            np.savez_compressed(feat, s=s.astype(np.float16), m=m.astype(np.float16))
+            np.savez_compressed(feat, s=s.astype(np.float16), m=m.astype(np.float16), H=hraw)
             raise SplitError(M["no_sched"].format(path=feat))
-        P, Lm = est
+        P, Lm, mono_pc, h3, payload_fallback = est
         say("sched", p=P, lm=Lm, ls=P - Lm)
-        lab, phases = lattice_labels(s, m, P, Lm, progress=prog(0.45, 0.75))
+        if payload_fallback:
+            say("payload_sched")
+        lab, phases = lattice_labels(s, m, P, Lm, progress=prog(0.45, 0.75),
+                                     mono_pc=mono_pc, h3=h3)
         runs = label_runs(lab)
 
         shifts = np.where(np.diff(phases) != 0)[0]
@@ -581,7 +680,9 @@ def process(video, ffmpeg=None, stream=0, swap=False, match_video=False, video_s
         for i in shifts[:15]:
             say("shift_at", t=stamp(i))
         a_st = 100 * float((lab[s > 1.0] == 1).mean()) if (s > 1.0).any() else 100.0
-        a_mo = 100 * float((lab[(s < 0.5) & (m >= 30)] == 0).mean()) if ((s < 0.5) & (m >= 30)).any() else 100.0
+        mono_sel = (((s >= MIC_S) & (s < 0.5) & (m >= 30)) if mono_pc
+                     else ((s < 0.5) & (m >= 30)))
+        a_mo = 100 * float((lab[mono_sel] == 0).mean()) if mono_sel.any() else 100.0
         say("agree", a=a_st, b=a_mo)
         if min(a_st, a_mo) < 90:
             say("low_agree")
